@@ -5,7 +5,7 @@ export type RoutedCustomer = Pick<Customer, 'email' | 'additionalEmails'>;
 export const EMAIL_PURPOSE_LABELS: Record<EmailPurpose, string> = {
   general: 'Allgemein',
   invoice: 'Rechnung',
-  delivery_note: 'Lieferschein',
+  delivery_note: 'Anhänge',
   reminder: 'Mahnung',
 };
 

@@ -19,7 +19,7 @@ describe('mailRouting', () => {
     expect(EMAIL_PURPOSE_LABELS).toEqual({
       general: 'Allgemein',
       invoice: 'Rechnung',
-      delivery_note: 'Lieferschein',
+      delivery_note: 'Anhänge',
       reminder: 'Mahnung',
     });
   });
