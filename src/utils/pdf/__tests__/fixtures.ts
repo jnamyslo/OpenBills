@@ -172,3 +172,28 @@ export const jpegWithSize = (base64Jpeg: string, width: number, height: number):
   }
   throw new Error('kein SOF-Segment');
 };
+
+/**
+ * JPEG mit EXIF-APP1-Segment (nur Orientation-Tag) direkt hinter dem SOI-Marker; ein vorhandenes
+ * EXIF ohne Orientation des Ausgangsbildes folgt dahinter und wird vom Leser übersprungen.
+ */
+export const jpegWithOrientation = (
+  base64Jpeg: string, width: number, height: number, orientation: number, byteOrder: 'II' | 'MM' = 'MM'
+): Uint8Array => {
+  const jpeg = jpegWithSize(base64Jpeg, width, height);
+  const little = byteOrder === 'II';
+  const tiff = new Uint8Array(26);
+  const view = new DataView(tiff.buffer);
+  tiff.set(new TextEncoder().encode(byteOrder), 0);
+  view.setUint16(2, 0x002a, little);
+  view.setUint32(4, 8, little);
+  view.setUint16(8, 1, little); // ein IFD0-Eintrag
+  view.setUint16(10, 0x0112, little);
+  view.setUint16(12, 3, little); // SHORT
+  view.setUint32(14, 1, little);
+  view.setUint16(18, orientation, little);
+  const segment = new Uint8Array(4 + 6 + tiff.length);
+  segment.set([0xff, 0xe1, 0, 2 + 6 + tiff.length, 0x45, 0x78, 0x69, 0x66, 0, 0]);
+  segment.set(tiff, 10);
+  return Uint8Array.from([...jpeg.subarray(0, 2), ...segment, ...jpeg.subarray(2)]);
+};

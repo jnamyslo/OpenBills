@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { decodePDFRawStream, PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFRawStream, PDFRef, PDFStream, PDFString } from 'pdf-lib';
 import type { PDFPage } from 'pdf-lib';
 import { generateInvoicePDF } from '../../pdfGenerator';
-import { appendAttachmentPages, classifyAttachments } from '../mergeAttachments';
+import { appendAttachmentPages, classifyAttachments, jpegOrientation } from '../mergeAttachments';
 import type { EmbeddedFile } from '../pdfA';
-import { JPEG_1X1_BASE64, jpegWithSize, solidPng, testInvoice, testItem, testOptions } from './fixtures';
+import { JPEG_1X1_BASE64, jpegWithOrientation, jpegWithSize, solidPng, testInvoice, testItem, testOptions } from './fixtures';
 
 const base64 = (bytes: Uint8Array) => {
   let s = '';
@@ -94,7 +94,7 @@ const load = async (blob: Blob) => PDFDocument.load(await blob.arrayBuffer(), { 
 const bytes = async (blob: Blob) => new Uint8Array(await blob.arrayBuffer());
 const sizes = (doc: PDFDocument) => doc.getPages().map(p => [p.getWidth(), p.getHeight()].map(n => Math.round(n * 100) / 100));
 
-/** Lage des Bildes auf einer Seite: Matrix aus den `cm`-Operatoren (translate, scale) im q-Block. */
+/** Lage des Bildes auf einer Seite: Matrix aus den `cm`-Operatoren im Inhaltsstrom (Einheitsquadrat des Bildes → Seite). */
 const imageBox = (page: PDFPage) => {
   const contents = page.node.Contents();
   const streams = contents instanceof PDFStream ? [contents] : (contents as PDFArray).asArray().map(r => page.doc.context.lookup(r as PDFRef, PDFStream));
@@ -108,7 +108,13 @@ const imageBox = (page: PDFPage) => {
       e * m[0] + f * m[2] + m[4], e * m[1] + f * m[3] + m[5],
     ];
   }
-  return { x: m[4], y: m[5], width: m[0], height: m[3] };
+  const at = (u: number, v: number): [number, number] => [m[0] * u + m[2] * v + m[4], m[1] * u + m[3] * v + m[5]];
+  const corners = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
+  const xs = corners.map(c => c[0]);
+  const ys = corners.map(c => c[1]);
+  const x = Math.min(...xs);
+  const y = Math.min(...ys);
+  return { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y, at };
 };
 
 describe('Anhänge als Seiten (generateInvoicePDF)', () => {
@@ -203,5 +209,101 @@ describe('appendAttachmentPages', () => {
     doc.addPage([100, 100]);
     await appendAttachmentPages(doc, [await pdfFile('a.pdf', [[200, 200]]), await pngFile('b.png', 10, 10)]);
     expect(sizes(doc)).toEqual([[100, 100], [200, 200], [595.28, 841.89]]);
+  });
+});
+
+describe('JPEG-Orientierung (EXIF)', () => {
+  const exifJpeg = (w: number, h: number, orientation: number, order: 'II' | 'MM' = 'MM') =>
+    jpegWithOrientation(JPEG_1X1_BASE64, w, h, orientation, order);
+
+  it('liest die Orientierung (beide Byte-Reihenfolgen); fehlend, defekt oder abgeschnitten = 1, ohne Fehler', () => {
+    for (const order of ['II', 'MM'] as const) {
+      for (let o = 1; o <= 8; o++) expect(jpegOrientation(exifJpeg(10, 10, o, order))).toBe(o);
+    }
+    expect(jpegOrientation(exifJpeg(10, 10, 9))).toBe(1);
+    expect(jpegOrientation(exifJpeg(10, 10, 0))).toBe(1);
+    expect(jpegOrientation(jpegWithSize(JPEG_1X1_BASE64, 10, 10))).toBe(1); // EXIF ohne Orientation-Tag
+    expect(jpegOrientation(garbage)).toBe(1);
+    expect(jpegOrientation(new Uint8Array(0))).toBe(1);
+    const full = exifJpeg(10, 10, 6);
+    for (const cut of [3, 5, 12, 20, 25, 30, 37]) expect(jpegOrientation(full.subarray(0, cut))).toBe(1);
+    const broken = full.slice();
+    broken.set([0xff, 0xff, 0xff, 0xff], 14); // TIFF-Kopf zerstört
+    expect(jpegOrientation(broken)).toBe(1);
+    const farIfd = full.slice();
+    new DataView(farIfd.buffer).setUint32(16, 0x7fffffff); // IFD-Offset weit außerhalb
+    expect(jpegOrientation(farIfd)).toBe(1);
+  });
+
+  const zugferdOpts = (appendedFiles: EmbeddedFile[]) => ({ ...zugferd, appendedFiles });
+  const place = async (bytesOfJpeg: Uint8Array) => {
+    const blob = await generateInvoicePDF(invoice(), zugferdOpts([file('foto.jpg', bytesOfJpeg, 'image/jpeg')]));
+    const doc = await load(blob);
+    const page = doc.getPages()[doc.getPageCount() - 1];
+    expect([page.getWidth(), page.getHeight()].map(n => Math.round(n * 100) / 100)).toEqual([595.28, 841.89]);
+    return imageBox(page);
+  };
+
+  // Wo landen die gespeicherte obere linke / obere rechte Ecke des Bildes (EXIF-Spezifikation)? T/B = oben/unten, L/R = links/rechts
+  const corners: Record<number, [string, string]> = {
+    1: ['TL', 'TR'], 2: ['TR', 'TL'], 3: ['BR', 'BL'], 4: ['BL', 'BR'],
+    5: ['TL', 'BL'], 6: ['TR', 'BR'], 7: ['BR', 'TR'], 8: ['BL', 'TL'],
+  };
+  const cornerOf = (box: ReturnType<typeof imageBox>, [x, y]: [number, number]) =>
+    `${Math.abs(y - (box.y + box.height)) < 1e-6 ? 'T' : Math.abs(y - box.y) < 1e-6 ? 'B' : '?'}${Math.abs(x - box.x) < 1e-6 ? 'L' : Math.abs(x - (box.x + box.width)) < 1e-6 ? 'R' : '?'}`;
+
+  it('Orientierung 6 und 8: im Querformat gespeichertes Bild erscheint hochkant, eingepasst und zentriert', async () => {
+    for (const orientation of [6, 8]) {
+      const box = await place(exifJpeg(1400, 700, orientation));
+      expect(box.height).toBeCloseTo(841.89 - 72, 2);
+      expect(box.width).toBeCloseTo((841.89 - 72) / 2, 2);
+      expect(box.x + box.width / 2).toBeCloseTo(595.28 / 2, 3);
+      expect(box.y + box.height / 2).toBeCloseTo(841.89 / 2, 3);
+      expect(box.x).toBeGreaterThanOrEqual(36);
+      expect(box.x + box.width).toBeLessThanOrEqual(595.28 - 36 + 1e-6);
+    }
+  });
+
+  it('Orientierung 3: Maße wie gespeichert (um 180° gedreht)', async () => {
+    const box = await place(exifJpeg(1400, 700, 3));
+    expect(box.width).toBeCloseTo(595.28 - 72, 2);
+    expect(box.height).toBeCloseTo((595.28 - 72) / 2, 2);
+  });
+
+  it('alle Orientierungen 1–8: Ecken liegen richtig (Drehung und Spiegelung), Maße vertauscht ab 5', async () => {
+    for (let orientation = 1; orientation <= 8; orientation++) {
+      const box = await place(exifJpeg(400, 200, orientation));
+      const [w, h] = orientation >= 5 ? [200, 400] : [400, 200]; // nicht vergrößert
+      expect(box.width).toBeCloseTo(w, 3);
+      expect(box.height).toBeCloseTo(h, 3);
+      expect(box.x + box.width / 2).toBeCloseTo(595.28 / 2, 3);
+      expect(box.y + box.height / 2).toBeCloseTo(841.89 / 2, 3);
+      const [topLeft, topRight] = corners[orientation];
+      expect([orientation, cornerOf(box, box.at(0, 1))]).toEqual([orientation, topLeft]);
+      expect([orientation, cornerOf(box, box.at(1, 1))]).toEqual([orientation, topRight]);
+    }
+  });
+
+  it('Orientierung 1, fehlendes und defektes EXIF: unverändert wie bisher', async () => {
+    const plain = await place(jpegWithSize(JPEG_1X1_BASE64, 1400, 700));
+    const one = await place(exifJpeg(1400, 700, 1));
+    const bad = exifJpeg(1400, 700, 6);
+    bad.set([0xff, 0xff, 0xff, 0xff], 14);
+    const broken = await place(bad);
+    for (const box of [plain, one, broken]) {
+      expect(box.width).toBeCloseTo(595.28 - 72, 2);
+      expect(box.height).toBeCloseTo((595.28 - 72) / 2, 2);
+      expect(cornerOf(box, box.at(0, 1))).toBe('TL');
+    }
+  });
+
+  it('PNG wird nie gedreht', async () => {
+    const blob = await generateInvoicePDF(invoice(), zugferdOpts([await pngFile('quer.png', 400, 200)]));
+    const doc = await load(blob);
+    const box = imageBox(doc.getPages()[doc.getPageCount() - 1]);
+    expect(box.width).toBeCloseTo(400, 3);
+    expect(box.height).toBeCloseTo(200, 3);
+    expect(box.at(0, 1)[1]).toBeCloseTo(box.y + 200, 3);
+    expect(box.at(0, 1)[0]).toBeCloseTo(box.x, 3);
   });
 });

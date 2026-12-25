@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { generateInvoicePDF, generateQuotePDF, generateReminderPDF } from '../../pdfGenerator';
 import { Invoice, Quote } from '../../../types';
-import { JPEG_1X1_BASE64, solidPng, testInvoice, testItem, testOptions } from './fixtures';
+import { JPEG_1X1_BASE64, jpegWithOrientation, solidPng, testInvoice, testItem, testOptions } from './fixtures';
 
 /**
  * Beispiel-PDFs für veraPDF/Mustang (scripts/pdfa-validate.sh).
@@ -43,11 +43,12 @@ describe.skipIf(!outDir)('PDF/A-Beispiele schreiben', () => {
     const { writeFile } = await import('node:fs/promises');
     const zugferd = { ...testOptions(bank), format: 'zugferd' as const };
     const bytesBase64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
-    // Anhang als Seiten: ein vollständiges PDF/A (Angebot) plus PNG und JPG
+    // Anhang als Seiten: ein vollständiges PDF/A (Angebot) plus PNG und JPGs (eines mit EXIF-Orientierung)
     const appended = [
       { name: 'Angebot.pdf', content: bytesBase64(new Uint8Array(await (await generateQuotePDF(quote, zugferd)).arrayBuffer())), contentType: 'application/pdf' },
       { name: 'Foto.png', content: bytesBase64(await solidPng(300, 200)), contentType: 'image/png' },
       { name: 'Scan.jpg', content: JPEG_1X1_BASE64, contentType: 'image/jpeg' },
+      { name: 'Gedreht.jpg', content: bytesBase64(jpegWithOrientation(JPEG_1X1_BASE64, 1, 1, 6)), contentType: 'image/jpeg' },
     ];
     const samples: [string, Blob][] = [
       ['rechnung-zugferd.pdf', await generateInvoicePDF(invoice, zugferd)],

@@ -1,6 +1,7 @@
 import { AFRelationship, PDFArray, PDFDict, PDFDocument, PDFHeader, PDFHexString, PDFName, PDFString } from 'pdf-lib';
 import type { PDFObject } from 'pdf-lib';
 import { SRGB_ICC_BASE64 } from './srgbProfile';
+import { decodeBase64 } from './base64';
 import { appendAttachmentPages } from './mergeAttachments';
 
 /**
@@ -106,9 +107,6 @@ export function buildXmp(meta: PdfAMetadata, facturX?: FacturXAttachment): strin
 </x:xmpmeta>
 <?xpacket end="w"?>`;
 }
-
-export const decodeBase64 = (content: string) =>
-  Uint8Array.from(atob(content.replace(/^data:[^,]*,/, '')), c => c.charCodeAt(0));
 
 /**
  * Eindeutige Dateinamen (ohne Beachtung der Groß-/Kleinschreibung, auch gegenüber `taken`):
