@@ -14,10 +14,14 @@ export interface Timestamps {
 // Customer Types
 // ============================================================================
 
+/** Verwendungszweck einer Zusatzadresse: general = Standard-Adresse. */
+export type EmailPurpose = 'general' | 'invoice' | 'delivery_note' | 'reminder';
+
 export interface CustomerEmail {
   id: UUID;
   email: string;
   label?: string;
+  purpose?: EmailPurpose;
   isActive: boolean;
 }
 
@@ -38,6 +42,8 @@ export interface Customer extends Timestamps {
   materials?: MaterialTemplate[];
   /** Archiviert (statt gelöscht): keine neuen Belege, Stammdaten gesperrt. */
   archivedAt?: string | null;
+  /** Anhänge in die E-Rechnung (ZUGFeRD-PDF) einfügen statt separat zu senden. */
+  embedAttachments?: boolean;
 }
 
 // ============================================================================
@@ -316,6 +322,9 @@ export interface JobInvoiceGeneration {
 // Company Types
 // ============================================================================
 
+/** Wie Anhänge in die E-Rechnung kommen: als Seiten hinter der Rechnung oder als PDF/A-3-Dateianhänge. */
+export type AttachmentEmbedMode = 'pages' | 'files';
+
 export type Locale = 'de-DE' | 'en-US' | 'fr-FR' | 'es-ES';
 
 export interface PaymentInformation {
@@ -370,6 +379,7 @@ export interface Company extends ReminderSettings, CompanyHeader {
   discountsEnabled?: boolean;
   showCombinedDropdowns?: boolean;
   isSmallBusiness?: boolean;
+  attachmentEmbedMode?: AttachmentEmbedMode;
   // Payment settings
   defaultPaymentDays?: number;
   immediatePaymentClause?: string;

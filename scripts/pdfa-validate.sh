@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prüft Beispiel-PDFs (Rechnung, Storno, Angebot, Mahnung) als PDF/A-3b mit veraPDF und die
-# ZUGFeRD-Rechnungen (*-zugferd.pdf) zusätzlich mit dem Mustang-Validator, jeweils in Docker.
+# ZUGFeRD-Rechnungen (*zugferd*.pdf) zusätzlich mit dem Mustang-Validator, jeweils in Docker.
 # Beispiele: src/utils/pdf/__tests__/pdfaSamples.test.ts
 #
 #   scripts/pdfa-validate.sh                  # lädt Mustang nach .pdfa/ (einmalig)
@@ -40,7 +40,7 @@ if [ "$SKIP_MUSTANG" != "--skip-mustang" ]; then
   if [ ! -f "$WORK/$JAR" ]; then
     curl -fsSL -o "$WORK/$JAR" "https://github.com/ZUGFeRD/mustangproject/releases/download/core-$MUSTANG_VERSION/$JAR"
   fi
-  for file in "$WORK"/samples/*-zugferd.pdf; do
+  for file in "$WORK"/samples/*zugferd*.pdf; do
     name=$(basename "$file" .pdf)
     docker run --rm -v "$WORK":/w eclipse-temurin:21-jre \
       java -jar "/w/$JAR" --action validate --no-notices --source "/w/samples/$name.pdf" \

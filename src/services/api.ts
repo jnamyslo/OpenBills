@@ -1,4 +1,4 @@
-import { ArchiveDocumentType, ArchiveEntry, ArchiveFormat, ArchiveSource, Customer, Invoice, Quote, Company, JobEntry, MaterialTemplate, InvoiceTemplate, HourlyRate, YearlyInvoiceStartNumber, InvoiceJournalResponse, ReportingStatistics, ReminderEligibility, DemoInfo, PlanInfo, PlanErrorBody, AuthUser, AuthRole, TokenStatus, AuditLogFilters, AuditLogPage, QuoteResponseView, QuoteDecision } from '../types';
+import { ArchiveDocumentType, ArchiveEntry, ArchiveFormat, ArchiveSource, Customer, EmailPurpose, Invoice, Quote, Company, JobEntry, MaterialTemplate, InvoiceTemplate, HourlyRate, YearlyInvoiceStartNumber, InvoiceJournalResponse, ReportingStatistics, ReminderEligibility, DemoInfo, PlanInfo, PlanErrorBody, AuthUser, AuthRole, TokenStatus, AuditLogFilters, AuditLogPage, QuoteResponseView, QuoteDecision } from '../types';
 import logger from '../utils/logger';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '/api';
@@ -225,17 +225,17 @@ class ApiService {
   }
 
   // Customer Email Methods
-  async addCustomerEmail(customerId: string, email: string, label?: string): Promise<{ id: string; email: string; label?: string; isActive: boolean }> {
+  async addCustomerEmail(customerId: string, email: string, label?: string, purpose?: EmailPurpose): Promise<{ id: string; email: string; label?: string; purpose: EmailPurpose; isActive: boolean }> {
     return this.request(`/customers/${customerId}/emails`, {
       method: 'POST',
-      body: JSON.stringify({ email, label }),
+      body: JSON.stringify({ email, label, purpose }),
     });
   }
 
-  async updateCustomerEmail(customerId: string, emailId: string, email: string, label?: string): Promise<{ id: string; email: string; label?: string; isActive: boolean }> {
+  async updateCustomerEmail(customerId: string, emailId: string, email: string, label?: string, purpose?: EmailPurpose): Promise<{ id: string; email: string; label?: string; purpose: EmailPurpose; isActive: boolean }> {
     return this.request(`/customers/${customerId}/emails/${emailId}`, {
       method: 'PUT',
-      body: JSON.stringify({ email, label }),
+      body: JSON.stringify({ email, label, purpose }),
     });
   }
 
@@ -609,6 +609,17 @@ class ApiService {
         customText,
         attachments,
       }),
+    });
+  }
+
+  async sendAttachmentsEmail(
+    customerEmails: string[],
+    invoiceData: Invoice,
+    attachments: EmailAttachment[]
+  ): Promise<MailSendResult> {
+    return this.request('/email/send-attachments', {
+      method: 'POST',
+      body: JSON.stringify({ customerEmails, invoiceData, attachments }),
     });
   }
 

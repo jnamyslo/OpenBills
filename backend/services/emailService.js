@@ -596,6 +596,92 @@ export const sendInvoiceEmailMultiFormat = async (customerEmail, invoiceFormats,
   }
 };
 
+/** Separate Mail mit den Anlagen einer E-Rechnung (wenn sie nicht ins PDF eingebettet werden). */
+export const sendAttachmentsEmail = async (customerEmails, invoiceData, attachments, companySettings = { primary_color: '#2563eb', secondary_color: '#64748b' }) => {
+  let emailHistoryData = null;
+
+  try {
+    const transporter = await createTransporter();
+    const senderInfo = await getSenderInfo();
+    const primaryColor = companySettings.primary_color || '#2563eb';
+    const title = invoiceMailTitle(invoiceData);
+    const subject = `Anlagen zu ${title}`;
+
+    const emailAttachments = attachments.map((attachment) => {
+      let content = attachment.content;
+      if (content.includes(',')) content = content.split(',')[1];
+      return {
+        filename: sanitizeFilename(attachment.name),
+        content: Buffer.from(content, 'base64'),
+        contentType: attachment.contentType || 'application/octet-stream'
+      };
+    });
+
+    const fileList = emailAttachments.map(att => `<li>${escapeHtml(att.filename)}</li>`).join('');
+    const emailHTML = `
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+</head>
+<body style="font-family: Arial, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px;">
+  <h2 style="color: ${primaryColor};">${escapeHtml(subject)}</h2>
+  <p>Sehr geehrte Damen und Herren,</p>
+  <p>anbei erhalten Sie die Anlagen zu ${escapeHtml(title)}:</p>
+  <ul>${fileList}</ul>
+  <p>Mit freundlichen Grüßen<br><strong>${escapeHtml(senderInfo.name)}</strong></p>
+</body>
+</html>
+    `.trim();
+
+    const recipients = customerEmails.join(', ');
+
+    emailHistoryData = {
+      sender_email: senderInfo.email,
+      sender_name: senderInfo.name,
+      recipient_email: recipients,
+      subject,
+      body_html: emailHTML,
+      attachments: emailAttachments.map(att => ({
+        filename: att.filename,
+        size: Buffer.byteLength(att.content),
+        contentType: att.contentType
+      })),
+      invoice_id: invoiceData.id || null,
+      invoice_number: invoiceData.invoiceNumber,
+      customer_id: invoiceData.customerId || null,
+      customer_name: invoiceData.customerName || 'Unknown',
+      email_type: 'invoice_attachments'
+    };
+
+    const result = await transporter.sendMail({
+      from: { name: senderInfo.name, address: senderInfo.email },
+      replyTo: senderInfo.replyTo,
+      to: recipients,
+      subject,
+      html: emailHTML,
+      attachments: emailAttachments
+    });
+    logger.info('Anhangs-E-Mail erfolgreich versendet:', result.messageId);
+
+    await saveEmailToHistory({
+      ...emailHistoryData,
+      message_id: result.messageId,
+      smtp_response: result
+    }, 'sent');
+
+    return { success: true, messageId: result.messageId };
+  } catch (error) {
+    logger.error('Fehler beim Versand der Anhangs-E-Mail:', error);
+
+    if (emailHistoryData) {
+      await saveEmailToHistory(emailHistoryData, 'failed', error.message);
+    }
+
+    throw new Error(`E-Mail-Versand fehlgeschlagen: ${error.message}`);
+  }
+};
+
 export const sendInvoiceEmail = async (customerEmail, invoicePDF, invoiceData, format = 'standard', customText = null, attachments = [], companySettings = { primary_color: '#2563eb', secondary_color: '#64748b' }) => {
   let emailHistoryData = null;
 

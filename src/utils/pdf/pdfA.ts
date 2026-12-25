@@ -1,5 +1,8 @@
-import { AFRelationship, PDFDocument, PDFHeader, PDFName, PDFString } from 'pdf-lib';
+import { AFRelationship, PDFArray, PDFDict, PDFDocument, PDFHeader, PDFHexString, PDFName, PDFString } from 'pdf-lib';
+import type { PDFObject } from 'pdf-lib';
 import { SRGB_ICC_BASE64 } from './srgbProfile';
+import { decodeBase64 } from './base64';
+import { appendAttachmentPages } from './mergeAttachments';
 
 /**
  * PDF/A-3b für alle ausgegebenen Belege (Rechnung, Storno, Angebot, Mahnung).
@@ -23,6 +26,14 @@ export interface FacturXAttachment {
   xml: string;
   /** fx:ConformanceLevel; das CII-XML nutzt die XRechnung-Spezifikationskennung */
   conformanceLevel: 'XRECHNUNG' | 'EN 16931';
+}
+
+/** Weitere Datei für das PDF/A-3 (z. B. Anlage zur Rechnung). */
+export interface EmbeddedFile {
+  name: string;
+  /** Base64, optional mit Data-URL-Präfix (`data:<mime>;base64,`) */
+  content: string;
+  contentType: string;
 }
 
 const escapeXml = (text: string) =>
@@ -97,18 +108,57 @@ export function buildXmp(meta: PdfAMetadata, facturX?: FacturXAttachment): strin
 <?xpacket end="w"?>`;
 }
 
+/**
+ * Eindeutige Dateinamen (ohne Beachtung der Groß-/Kleinschreibung, auch gegenüber `taken`):
+ * Kollisionen erhalten vor der Endung den Suffix `_2`, `_3` …; Reihenfolge bleibt erhalten.
+ */
+function uniqueNames(names: string[], taken: string[]): string[] {
+  const used = new Set(taken.map(n => n.toLowerCase()));
+  return names.map(raw => {
+    const name = raw.trim() || 'Anlage';
+    const dot = name.lastIndexOf('.');
+    const [base, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ''];
+    let candidate = name;
+    for (let n = 2; used.has(candidate.toLowerCase()); n++) candidate = `${base}_${n}${ext}`;
+    used.add(candidate.toLowerCase());
+    return candidate;
+  });
+}
+
+/** pdf-lib hängt Einträge unsortiert an; der Namensbaum verlangt lexikalische Reihenfolge (PDF 32000, 7.9.6). */
+function sortEmbeddedFilesTree(doc: PDFDocument) {
+  const names = doc.catalog
+    .lookup(PDFName.of('Names'), PDFDict)
+    .lookup(PDFName.of('EmbeddedFiles'), PDFDict)
+    .lookup(PDFName.of('Names'), PDFArray);
+  const pairs: [string, PDFObject][] = [];
+  for (let i = 0; i < names.size(); i += 2) {
+    pairs.push([(names.lookup(i) as PDFHexString | PDFString).decodeText(), names.get(i + 1)]);
+  }
+  pairs.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  pairs.forEach(([name, ref], i) => {
+    names.set(2 * i, PDFHexString.fromText(name));
+    names.set(2 * i + 1, ref);
+  });
+}
+
 const iccBytes = () => Uint8Array.from(atob(SRGB_ICC_BASE64), c => c.charCodeAt(0));
 
 /** Macht aus einem jsPDF-Ergebnis ein PDF/A-3b (optional mit ZUGFeRD-/Factur-X-XML). */
 export async function finalizePdfA(
   pdfBytes: ArrayBuffer,
   meta: PdfAMetadata,
-  facturX?: FacturXAttachment
+  facturX?: FacturXAttachment,
+  embeddedFiles?: EmbeddedFile[],
+  appendedFiles?: EmbeddedFile[]
 ): Promise<Uint8Array> {
   // updateMetadata: false – sonst setzt pdf-lib Producer und Datum auf „jetzt“
   const doc = await PDFDocument.load(pdfBytes, { updateMetadata: false });
   const { context, catalog } = doc;
   context.header = PDFHeader.forVersion(1, 7);
+
+  // Seiten der Anhänge direkt hinter die Rechnungsseiten (nur zusammen mit factur-x.xml)
+  if (facturX && appendedFiles && appendedFiles.length > 0) await appendAttachmentPages(doc, appendedFiles);
 
   // Info-Dictionary muss den XMP-Werten entsprechen
   doc.setTitle(meta.title);
@@ -125,6 +175,23 @@ export async function finalizePdfA(
       modificationDate: meta.date,
       afRelationship: AFRelationship.Alternative,
     });
+
+    // Anlagen nur zusammen mit factur-x.xml (Supplement); Name nie gleich dem Factur-X-XML
+    const files = embeddedFiles ?? [];
+    const names = uniqueNames(files.map(f => f.name), [FACTURX_FILENAME]);
+    for (const [i, file] of files.entries()) {
+      await doc.attach(decodeBase64(file.content), names[i], {
+        mimeType: file.contentType,
+        description: 'Anlage zur Rechnung',
+        creationDate: meta.date,
+        modificationDate: meta.date,
+        afRelationship: AFRelationship.Supplement,
+      });
+    }
+    if (files.length > 0) {
+      await doc.flush(); // Anlagen erst beim Speichern eingebettet; Einträge müssen vorher existieren
+      sortEmbeddedFilesTree(doc);
+    }
   }
 
   const profile = context.register(context.flateStream(iccBytes(), { N: 3 }));
@@ -146,6 +213,12 @@ export async function finalizePdfA(
 }
 
 /** Wie `finalizePdfA`, als Blob. */
-export async function finalizePdfABlob(pdfBytes: ArrayBuffer, meta: PdfAMetadata, facturX?: FacturXAttachment): Promise<Blob> {
-  return new Blob([await finalizePdfA(pdfBytes, meta, facturX)], { type: 'application/pdf' });
+export async function finalizePdfABlob(
+  pdfBytes: ArrayBuffer,
+  meta: PdfAMetadata,
+  facturX?: FacturXAttachment,
+  embeddedFiles?: EmbeddedFile[],
+  appendedFiles?: EmbeddedFile[]
+): Promise<Blob> {
+  return new Blob([await finalizePdfA(pdfBytes, meta, facturX, embeddedFiles, appendedFiles)], { type: 'application/pdf' });
 }

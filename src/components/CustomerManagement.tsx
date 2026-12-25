@@ -5,8 +5,9 @@ import { useCustomers } from '../context/CustomerContext';
 import { usePlan } from '../context/PlanContext';
 import { PlanLockedNotice } from './PlanLockedNotice';
 import { Modal } from './Modal';
-import { Customer, CustomerEmail, HourlyRate, MaterialTemplate } from '../types';
+import { Customer, CustomerEmail, EmailPurpose, HourlyRate, MaterialTemplate } from '../types';
 import { apiService } from '../services/api';
+import { EMAIL_PURPOSE_LABELS } from '../utils/mailRouting';
 import { findDuplicateCustomer, showDuplicateCustomerAlert, formatCustomerNumber } from '../utils/customerUtils';
 import { clearCreateRoute } from '../utils/quickActions';
 
@@ -23,7 +24,7 @@ export function CustomerManagement({ autoCreate }: CustomerManagementProps = {})
   const [searchTerm, setSearchTerm] = useState('');
   const [showArchived, setShowArchived] = useState(false);
   const [additionalEmails, setAdditionalEmails] = useState<CustomerEmail[]>([]);
-  const [newEmailData, setNewEmailData] = useState({ email: '', label: '' });
+  const [newEmailData, setNewEmailData] = useState<{ email: string; label: string; purpose: EmailPurpose }>({ email: '', label: '', purpose: 'general' });
   const [isAddingEmail, setIsAddingEmail] = useState(false);
   const [customerHourlyRates, setCustomerHourlyRates] = useState<HourlyRate[]>([]);
   const [, setIsAddingHourlyRate] = useState(false);
@@ -61,6 +62,7 @@ export function CustomerManagement({ autoCreate }: CustomerManagementProps = {})
     country: 'Deutschland',
     taxId: '',
     phone: '',
+    embedAttachments: false,
   });
 
   const filteredCustomers = customers.filter(customer => {
@@ -89,6 +91,7 @@ export function CustomerManagement({ autoCreate }: CustomerManagementProps = {})
         country: customer.country,
         taxId: customer.taxId || '',
         phone: customer.phone || '',
+        embedAttachments: customer.embedAttachments ?? false,
       });
       setAdditionalEmails(customer.additionalEmails || []);
       setCustomerHourlyRates(customer.hourlyRates || []);
@@ -112,12 +115,13 @@ export function CustomerManagement({ autoCreate }: CustomerManagementProps = {})
         country: 'Deutschland',
         taxId: '',
         phone: '',
+        embedAttachments: false,
       });
       setAdditionalEmails([]);
       setCustomerHourlyRates([]);
       setCustomerMaterials([]);
     }
-    setNewEmailData({ email: '', label: '' });
+    setNewEmailData({ email: '', label: '', purpose: 'general' });
     setIsAddingEmail(false);
     setIsAddingHourlyRate(false);
     setEditingHourlyRate(null);
@@ -188,7 +192,7 @@ export function CustomerManagement({ autoCreate }: CustomerManagementProps = {})
         const tempAdditionalEmails = additionalEmails.filter(email => email.id.startsWith('temp-'));
         for (const email of tempAdditionalEmails) {
           try {
-            await apiService.addCustomerEmail(newCustomer.id, email.email, email.label);
+            await apiService.addCustomerEmail(newCustomer.id, email.email, email.label, email.purpose);
           } catch (error) {
             logger.error('Error adding additional email:', error);
           }
@@ -348,7 +352,8 @@ export function CustomerManagement({ autoCreate }: CustomerManagementProps = {})
         const newEmail = await apiService.addCustomerEmail(
           editingCustomer.id,
           newEmailData.email.trim(),
-          newEmailData.label.trim() || undefined
+          newEmailData.label.trim() || undefined,
+          newEmailData.purpose
         );
         setAdditionalEmails([...additionalEmails, newEmail]);
       } catch (error) {
@@ -361,12 +366,13 @@ export function CustomerManagement({ autoCreate }: CustomerManagementProps = {})
         id: `temp-${Date.now()}`,
         email: newEmailData.email.trim(),
         label: newEmailData.label.trim() || undefined,
+        purpose: newEmailData.purpose,
         isActive: true
       };
       setAdditionalEmails([...additionalEmails, tempEmail]);
     }
 
-    setNewEmailData({ email: '', label: '' });
+    setNewEmailData({ email: '', label: '', purpose: 'general' });
     setIsAddingEmail(false);
   };
 
@@ -996,6 +1002,11 @@ export function CustomerManagement({ autoCreate }: CustomerManagementProps = {})
                             <div className="text-xs text-gray-500">{email.label}</div>
                           )}
                         </div>
+                        <span className={`px-1.5 py-0.5 text-xs rounded flex-shrink-0 ${
+                          (email.purpose ?? 'general') === 'general' ? 'bg-gray-100 text-gray-600' : 'bg-purple-100 text-purple-700'
+                        }`}>
+                          {EMAIL_PURPOSE_LABELS[email.purpose ?? 'general']}
+                        </span>
                         <button
                           type="button"
                           onClick={() => handleRemoveEmail(email.id)}
@@ -1036,6 +1047,20 @@ export function CustomerManagement({ autoCreate }: CustomerManagementProps = {})
                         placeholder="z.B. Buchhaltung, Geschäftsführung"
                       />
                     </div>
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-1">
+                        Verwendung
+                      </label>
+                      <select
+                        value={newEmailData.purpose}
+                        onChange={(e) => setNewEmailData({ ...newEmailData, purpose: e.target.value as EmailPurpose })}
+                        className="w-full px-3 py-2 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      >
+                        {(Object.keys(EMAIL_PURPOSE_LABELS) as EmailPurpose[]).map((purpose) => (
+                          <option key={purpose} value={purpose}>{EMAIL_PURPOSE_LABELS[purpose]}</option>
+                        ))}
+                      </select>
+                    </div>
                     <div className="flex space-x-2">
                       <button
                         type="button"
@@ -1048,7 +1073,7 @@ export function CustomerManagement({ autoCreate }: CustomerManagementProps = {})
                         type="button"
                         onClick={() => {
                           setIsAddingEmail(false);
-                          setNewEmailData({ email: '', label: '' });
+                          setNewEmailData({ email: '', label: '', purpose: 'general' });
                         }}
                         className="px-3 py-2 bg-gray-300 text-gray-700 rounded-lg hover:bg-gray-400 transition-colors text-sm"
                       >
@@ -1057,6 +1082,22 @@ export function CustomerManagement({ autoCreate }: CustomerManagementProps = {})
                     </div>
                   </div>
                 )}
+                <p className="text-xs text-gray-500 mt-2">
+                  Ist für eine Verwendung keine Adresse hinterlegt, gelten die allgemeinen Adressen.{' '}
+                  Wird im Versanddialog eine Adresse mit der Verwendung „Anhänge“ angehakt, erhält sie nur die Anhänge; Adressen mit der Verwendung „Rechnung“ erhalten dann nur die Rechnung. Außerdem gehen Anhänge, die sich nicht in die E-Rechnung einfügen lassen (z. B. Word-Dateien), automatisch an diese Adresse.
+                </p>
+              </div>
+
+              <div>
+                <label className="flex items-center space-x-2 text-sm text-gray-700">
+                  <input
+                    type="checkbox"
+                    checked={formData.embedAttachments}
+                    onChange={(e) => setFormData({ ...formData, embedAttachments: e.target.checked })}
+                    className="rounded border-gray-300"
+                  />
+                  <span>Anhänge in die E-Rechnung einfügen (nur ZUGFeRD, eine E-Mail pro Rechnung)</span>
+                </label>
               </div>
 
               {hasFeature('customerPricing') ? (

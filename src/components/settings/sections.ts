@@ -71,7 +71,7 @@ export const SETTINGS_SECTIONS: SettingsSectionDef[] = [
     group: 'Dokumente',
     label: 'eRechnung',
     description: 'ZUGFeRD und XRechnung',
-    fields: [],
+    fields: ['attachmentEmbedMode'],
   },
   {
     id: 'mahnwesen',

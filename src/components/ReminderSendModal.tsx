@@ -13,6 +13,7 @@ import logger from '../utils/logger';
 import { withInvoiceContent } from '../utils/attachmentContent';
 import { DocumentPreview, PreviewDocument } from './DocumentPreview';
 import { archiveAndDownload, notArchivedNote } from '../utils/archiveOutput';
+import { EMAIL_PURPOSE_LABELS, purposeEmails, resolveRecipients } from '../utils/mailRouting';
 
 interface ReminderSendModalProps {
   isOpen: boolean;
@@ -78,7 +79,7 @@ export function ReminderSendModal({
 
   useEffect(() => {
     if (isOpen) {
-      // Pre-select all active customer emails
+      // Pre-select recipients per customer settings (reminder addresses, else standard addresses)
       let activeEmails: string[] = [];
       
       if (isBulkMode && bulkInvoices.length > 0) {
@@ -88,22 +89,14 @@ export function ReminderSendModal({
         bulkInvoices.forEach(inv => {
           const invCustomer = customers.find(c => c.id === inv.customerId);
           if (invCustomer) {
-            if (invCustomer.email) {
-              uniqueEmails.add(invCustomer.email);
-            }
-            invCustomer.additionalEmails?.filter(e => e.isActive).forEach(e => {
-              uniqueEmails.add(e.email);
-            });
+            resolveRecipients(invCustomer, 'reminder').forEach(email => uniqueEmails.add(email));
           }
         });
         
         activeEmails = Array.from(uniqueEmails);
       } else {
         // Single invoice mode - just use the provided customer
-        activeEmails = [
-          customer.email,
-          ...(customer.additionalEmails?.filter(e => e.isActive).map(e => e.email) || [])
-        ].filter(Boolean);
+        activeEmails = resolveRecipients(customer, 'reminder');
       }
       
       setSelectedEmails(activeEmails);
@@ -248,7 +241,8 @@ export function ReminderSendModal({
           // Prepare additional attachments (original invoice + its attachments)
           const additionalAttachments: { name: string; content: string; contentType: string }[] = [];
           
-          if (includeOriginalInvoice) {
+          // Customers with reminder addresses only receive the reminder PDF
+          if (includeOriginalInvoice && purposeEmails(invCustomer, 'reminder').length === 0) {
             try {
               // Import generateInvoicePDF dynamically
               const { generateInvoicePDF } = await import('../utils/pdfGenerator');
@@ -365,6 +359,8 @@ export function ReminderSendModal({
         : [...prev, email]
     );
   };
+
+  const singleReminderOnly = !isBulkMode && purposeEmails(customer, 'reminder').length > 0;
 
   return (
     <>
@@ -517,8 +513,9 @@ export function ReminderSendModal({
               <input
                 type="checkbox"
                 id="includeOriginalInvoice"
-                checked={includeOriginalInvoice}
+                checked={includeOriginalInvoice && !singleReminderOnly}
                 onChange={(e) => setIncludeOriginalInvoice(e.target.checked)}
+                disabled={singleReminderOnly}
                 className="custom-checkbox mt-1"
               />
               <label htmlFor="includeOriginalInvoice" className="ml-2 text-sm">
@@ -526,6 +523,14 @@ export function ReminderSendModal({
                 <p className="text-gray-600 text-xs mt-0.5">
                   Die ursprüngliche Rechnung samt aller Anhänge wird zusätzlich zur Mahnung per E-Mail versendet
                 </p>
+                {singleReminderOnly && (
+                  <p className="text-gray-600 text-xs mt-0.5">Nur Mahnung als PDF (Kundenvorgabe)</p>
+                )}
+                {isBulkMode && (
+                  <p className="text-gray-600 text-xs mt-0.5">
+                    Kunden mit Mahn-Adresse erhalten nur die Mahnung als PDF (Kundenvorgabe)
+                  </p>
+                )}
               </label>
             </div>
 
@@ -574,6 +579,11 @@ export function ReminderSendModal({
                                   <span className="ml-2 text-sm">{emailObj.email}</span>
                                   {emailObj.label && (
                                     <span className="ml-2 text-xs text-gray-500">({emailObj.label})</span>
+                                  )}
+                                  {emailObj.purpose && emailObj.purpose !== 'general' && (
+                                    <span className="ml-2 px-1.5 py-0.5 text-xs bg-purple-100 text-purple-700 rounded">
+                                      {EMAIL_PURPOSE_LABELS[emailObj.purpose]}
+                                    </span>
                                   )}
                                 </label>
                               ))}
@@ -648,6 +658,11 @@ export function ReminderSendModal({
                             <span className="ml-2 text-sm">{emailObj.email}</span>
                             {emailObj.label && (
                               <span className="ml-2 text-xs text-gray-500">({emailObj.label})</span>
+                            )}
+                            {emailObj.purpose && emailObj.purpose !== 'general' && (
+                              <span className="ml-2 px-1.5 py-0.5 text-xs bg-purple-100 text-purple-700 rounded">
+                                {EMAIL_PURPOSE_LABELS[emailObj.purpose]}
+                              </span>
                             )}
                           </label>
                         ))}

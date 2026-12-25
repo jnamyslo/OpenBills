@@ -32,6 +32,7 @@ export const defaultCompany: Company = {
   invoiceStartNumber: 1,
   showCombinedDropdowns: false,
   isSmallBusiness: false,
+  attachmentEmbedMode: 'pages',
   hourlyRates: [
     {
       id: '1',

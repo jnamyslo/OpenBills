@@ -77,6 +77,7 @@ router.get('/', async (req, res) => {
       showCombinedDropdowns: row.show_combined_dropdowns !== null ? row.show_combined_dropdowns : false,
       // Small business regulation
       isSmallBusiness: row.is_small_business || false,
+      attachmentEmbedMode: row.attachment_embed_mode,
       // Legacy fields for backward compatibility
       bankAccount: row.bank_account || row.payment_bank_account,
       bic: row.bic || row.payment_bic,
@@ -255,6 +256,13 @@ router.put('/', async (req, res) => {
       updates.push(`is_small_business = $${paramIndex++}`);
       values.push(req.body.isSmallBusiness);
     }
+    if (req.body.attachmentEmbedMode !== undefined) {
+      if (!['pages', 'files'].includes(req.body.attachmentEmbedMode)) {
+        return res.status(400).json({ error: "attachmentEmbedMode muss 'pages' oder 'files' sein." });
+      }
+      updates.push(`attachment_embed_mode = $${paramIndex++}`);
+      values.push(req.body.attachmentEmbedMode);
+    }
     
     // Handle reminder settings
     if (req.body.remindersEnabled !== undefined) {
@@ -411,6 +419,7 @@ router.put('/', async (req, res) => {
       showCombinedDropdowns: row.show_combined_dropdowns !== null ? row.show_combined_dropdowns : false,
       // Small business regulation
       isSmallBusiness: row.is_small_business || false,
+      attachmentEmbedMode: row.attachment_embed_mode,
       // Legacy fields for backward compatibility
       bankAccount: row.bank_account || row.payment_bank_account,
       bic: row.bic || row.payment_bic,

@@ -9,6 +9,8 @@ import { customerArchivedError, sendCustomerArchivedError } from '../utils/custo
 
 const router = express.Router();
 
+const EMAIL_PURPOSES = ['general', 'invoice', 'delivery_note', 'reminder'];
+
 // Kundenspezifische Stundensätze/Materialien nur ab Professional; Bestandsdaten bleiben lesbar
 router.use(['/:id/hourly-rates', '/:id/materials'], requireFeature('customerPricing', { allowRead: true }));
 
@@ -31,6 +33,7 @@ router.get('/', async (req, res) => {
         c.phone,
         c.created_at,
         c.archived_at,
+        c.embed_attachments,
         -- Additional emails (JSON aggregation)
         COALESCE(
           JSON_AGG(
@@ -40,6 +43,7 @@ router.get('/', async (req, res) => {
                   'id', ce.id,
                   'email', ce.email,
                   'label', ce.label,
+                  'purpose', ce.purpose,
                   'isActive', ce.is_active
                 )
               ELSE NULL
@@ -94,7 +98,7 @@ router.get('/', async (req, res) => {
       LEFT JOIN customer_specific_materials cm ON c.id = cm.customer_id
       GROUP BY 
         c.id, c.customer_number, c.name, c.email, c.address, c.address_supplement, c.city, 
-        c.postal_code, c.country, c.tax_id, c.phone, c.created_at, c.archived_at
+        c.postal_code, c.country, c.tax_id, c.phone, c.created_at, c.archived_at, c.embed_attachments
       ORDER BY c.created_at DESC
     `);
     
@@ -122,7 +126,8 @@ router.get('/', async (req, res) => {
         taxRate: parseFloat(material.taxRate)
       })),
       createdAt: row.created_at,
-      archivedAt: row.archived_at
+      archivedAt: row.archived_at,
+      embedAttachments: row.embed_attachments
     }));
     res.json(customers);
   } catch (error) {
@@ -157,6 +162,7 @@ router.get('/:id', async (req, res) => {
         c.phone,
         c.created_at,
         c.archived_at,
+        c.embed_attachments,
         -- Additional emails (JSON aggregation)
         COALESCE(
           JSON_AGG(
@@ -166,6 +172,7 @@ router.get('/:id', async (req, res) => {
                   'id', ce.id,
                   'email', ce.email,
                   'label', ce.label,
+                  'purpose', ce.purpose,
                   'isActive', ce.is_active
                 )
               ELSE NULL
@@ -223,7 +230,7 @@ router.get('/:id', async (req, res) => {
       WHERE c.id = $1
       GROUP BY 
         c.id, c.customer_number, c.name, c.email, c.address, c.address_supplement, c.city, 
-        c.postal_code, c.country, c.tax_id, c.phone, c.created_at, c.archived_at
+        c.postal_code, c.country, c.tax_id, c.phone, c.created_at, c.archived_at, c.embed_attachments
     `, [id]);
     
     if (result.rows.length === 0) {
@@ -282,7 +289,8 @@ router.get('/:id', async (req, res) => {
           return a.name.localeCompare(b.name);
         }),
       createdAt: row.created_at,
-      archivedAt: row.archived_at
+      archivedAt: row.archived_at,
+      embedAttachments: row.embed_attachments
     };
     
     res.json(customer);
@@ -301,7 +309,7 @@ router.get('/:id', async (req, res) => {
 // Create new customer
 router.post('/', async (req, res) => {
   try {
-    const { name, email, address, addressSupplement, city, postalCode, country, taxId, phone } = req.body;
+    const { name, email, address, addressSupplement, city, postalCode, country, taxId, phone, embedAttachments } = req.body;
 
     const validation = validateSchema(req.body, schemas.customer);
     if (!validation.valid) {
@@ -340,10 +348,10 @@ router.post('/', async (req, res) => {
 
       try {
         const result = await query(`
-          INSERT INTO customers (customer_number, name, email, address, address_supplement, city, postal_code, country, tax_id, phone)
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+          INSERT INTO customers (customer_number, name, email, address, address_supplement, city, postal_code, country, tax_id, phone, embed_attachments)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, false))
           RETURNING *
-        `, [customerNumber, name, email || null, address, addressSupplement || null, city, postalCode, country, taxId, phone]);
+        `, [customerNumber, name, email || null, address, addressSupplement || null, city, postalCode, country, taxId, phone, typeof embedAttachments === 'boolean' ? embedAttachments : null]);
 
         const row = result.rows[0];
         const customer = {
@@ -358,7 +366,8 @@ router.post('/', async (req, res) => {
           country: row.country,
           taxId: row.tax_id,
           phone: row.phone,
-          createdAt: row.created_at
+          createdAt: row.created_at,
+          embedAttachments: row.embed_attachments
         };
 
         return res.status(201).json(customer);
@@ -390,16 +399,16 @@ router.post('/', async (req, res) => {
 router.put('/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, email, address, addressSupplement, city, postalCode, country, taxId, phone } = req.body;
+    const { name, email, address, addressSupplement, city, postalCode, country, taxId, phone, embedAttachments } = req.body;
 
     // Archivierte Kunden: Stammdaten bleiben unverändert (nachträglich erzeugte Fassungen = Original)
     const result = await query(`
       UPDATE customers 
       SET name = $1, email = $2, address = $3, address_supplement = $4, city = $5, postal_code = $6, 
-          country = $7, tax_id = $8, phone = $9
+          country = $7, tax_id = $8, phone = $9, embed_attachments = COALESCE($11, embed_attachments)
       WHERE id = $10 AND archived_at IS NULL
       RETURNING *
-    `, [name, email || null, address, addressSupplement || null, city, postalCode, country, taxId, phone, id]);
+    `, [name, email || null, address, addressSupplement || null, city, postalCode, country, taxId, phone, id, typeof embedAttachments === 'boolean' ? embedAttachments : null]);
 
     if (result.rows.length === 0) {
       const exists = await query('SELECT 1 FROM customers WHERE id = $1', [id]);
@@ -421,7 +430,8 @@ router.put('/:id', async (req, res) => {
       country: row.country,
       taxId: row.tax_id,
       phone: row.phone,
-      createdAt: row.created_at
+      createdAt: row.created_at,
+      embedAttachments: row.embed_attachments
     };
 
     res.json(customer);
@@ -498,10 +508,13 @@ router.post('/:id/unarchive', (req, res) => setArchived(req, res, false));
 router.post('/:id/emails', async (req, res) => {
   try {
     const { id } = req.params;
-    const { email, label } = req.body;
+    const { email, label, purpose } = req.body;
 
     if (!email) {
       return res.status(400).json({ error: 'Email is required' });
+    }
+    if (purpose !== undefined && purpose !== null && !EMAIL_PURPOSES.includes(purpose)) {
+      return res.status(400).json({ error: 'Invalid purpose' });
     }
 
     // Check if customer exists
@@ -521,15 +534,16 @@ router.post('/:id/emails', async (req, res) => {
     }
 
     const result = await query(`
-      INSERT INTO customer_emails (customer_id, email, label, is_active)
-      VALUES ($1, $2, $3, true)
-      RETURNING id, email, label, is_active
-    `, [id, email, label || null]);
+      INSERT INTO customer_emails (customer_id, email, label, purpose, is_active)
+      VALUES ($1, $2, $3, $4, true)
+      RETURNING id, email, label, purpose, is_active
+    `, [id, email, label || null, purpose || 'general']);
 
     const newEmail = {
       id: result.rows[0].id,
       email: result.rows[0].email,
       label: result.rows[0].label,
+      purpose: result.rows[0].purpose,
       isActive: result.rows[0].is_active
     };
 
@@ -544,19 +558,22 @@ router.post('/:id/emails', async (req, res) => {
 router.put('/:customerId/emails/:emailId', async (req, res) => {
   try {
     const { customerId, emailId } = req.params;
-    const { email, label } = req.body;
+    const { email, label, purpose } = req.body;
 
     if (!email) {
       return res.status(400).json({ error: 'Email is required' });
+    }
+    if (purpose !== undefined && purpose !== null && !EMAIL_PURPOSES.includes(purpose)) {
+      return res.status(400).json({ error: 'Invalid purpose' });
     }
 
     // Check if email belongs to customer
     const result = await query(`
       UPDATE customer_emails 
-      SET email = $1, label = $2
+      SET email = $1, label = $2, purpose = COALESCE($5, purpose)
       WHERE id = $3 AND customer_id = $4
-      RETURNING id, email, label, is_active
-    `, [email, label || null, emailId, customerId]);
+      RETURNING id, email, label, purpose, is_active
+    `, [email, label || null, emailId, customerId, purpose || null]);
 
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'Email not found' });
@@ -566,6 +583,7 @@ router.put('/:customerId/emails/:emailId', async (req, res) => {
       id: result.rows[0].id,
       email: result.rows[0].email,
       label: result.rows[0].label,
+      purpose: result.rows[0].purpose,
       isActive: result.rows[0].is_active
     };
 

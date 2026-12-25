@@ -1,9 +1,10 @@
 import { Modal } from './Modal';
 import React, { useState } from 'react';
 import { X, Mail, FileText, Send, Plus, Trash2, Upload, CheckCircle } from 'lucide-react';
-import { Invoice, Quote } from '../types';
+import { CustomerEmail, Invoice, Quote } from '../types';
 import { AttachmentFile, formatFileSize, getFileIcon, validateFile } from '../utils/fileUtils';
 import { generateUUID } from '../utils/uuid';
+import { EMAIL_PURPOSE_LABELS, resolveRecipients, routeInvoiceRecipients, standardEmails, validateInvoiceRouting } from '../utils/mailRouting';
 
 interface EmailSendModalProps {
   isOpen: boolean;
@@ -11,7 +12,7 @@ interface EmailSendModalProps {
   onSend: (formats: ('zugferd' | 'xrechnung')[], customText?: string, attachments?: AttachmentFile[], selectedDocumentAttachmentIds?: string[], selectedEmails?: string[], manualEmails?: string[]) => void;
   document: Invoice | Quote; // Can be either invoice or quote
   documentType?: 'invoice' | 'quote'; // Type of document
-  customer: { email: string; additionalEmails?: { id: string; email: string; label?: string; isActive: boolean }[] };
+  customer: { email: string; additionalEmails?: CustomerEmail[]; embedAttachments?: boolean };
   isLoading: boolean;
   isBulkMode?: boolean;
   bulkCount?: number;
@@ -44,17 +45,11 @@ export function EmailSendModal({
   // Initialize selected emails when modal opens
   React.useEffect(() => {
     if (isOpen && customer) {
-      const allEmails = [];
-      // Only add customer email if it exists and is not empty
-      if (customer.email && customer.email.trim()) {
-        allEmails.push(customer.email);
-      }
-      if (customer.additionalEmails) {
-        allEmails.push(...customer.additionalEmails.filter(e => e.isActive).map(e => e.email));
-      }
-      setSelectedEmails(allEmails); // Start with all available emails selected
+      // Rechnungen: Zweckadressen bzw. Standard-Adressen, Angebote: Standard-Adressen
+      setSelectedEmails(isQuote ? standardEmails(customer) : resolveRecipients(customer, 'invoice'));
+      if (customer.embedAttachments) setSelectedFormats(['zugferd']);
     }
-  }, [isOpen, customer]);
+  }, [isOpen, customer, isQuote]);
 
   if (!isOpen) return null;
 
@@ -99,6 +94,18 @@ export function EmailSendModal({
     setAttachments((prev: AttachmentFile[]) => prev.filter((att: AttachmentFile) => att.id !== id));
   };
 
+  const routing = customer && !isBulkMode
+    ? routeInvoiceRecipients(customer, [...selectedEmails, ...manualEmails.filter(e => e.trim())])
+    : { full: [], invoiceOnly: [], attachmentRecipients: [] };
+  const currentSelectedAttachmentIds = selectedDocumentAttachmentIds.filter(id => document.attachments?.some(att => att.id === id));
+  const hasAttachmentRecipients = isInvoice && !isBulkMode && routing.attachmentRecipients.length > 0;
+
+  // Anhänge-Adresse angehakt: alle Rechnungsanhänge mit auswählen (bereits gewählte bleiben)
+  const tickAllInvoiceAttachments = () => {
+    const allIds = (document.attachments ?? []).map(att => att.id);
+    setSelectedDocumentAttachmentIds(prev => [...prev, ...allIds.filter(id => !prev.includes(id))]);
+  };
+
   const handleSend = () => {
     const finalManualEmails = manualEmails.filter(email => email.trim() !== '');
     const totalEmailCount = selectedEmails.length + finalManualEmails.length;
@@ -117,6 +124,15 @@ export function EmailSendModal({
       }
     }
     
+    if (hasAttachmentRecipients) {
+      const attachmentCount = attachments.length + currentSelectedAttachmentIds.length;
+      const routingError = validateInvoiceRouting(routing, attachmentCount);
+      if (routingError) {
+        alert(routingError);
+        return;
+      }
+    }
+
     onSend(selectedFormats, showCustomText ? customText : undefined, attachments, selectedDocumentAttachmentIds, selectedEmails, finalManualEmails);
   };
 
@@ -139,8 +155,10 @@ export function EmailSendModal({
     }
   ];
 
-  const isFormatDisabled = () => {
-    return false; // Keine Beschränkungen mehr
+  const embedOnly = !!customer?.embedAttachments;
+
+  const isFormatDisabled = (format: 'zugferd' | 'xrechnung') => {
+    return embedOnly && format === 'xrechnung';
   };
 
   return (
@@ -257,6 +275,7 @@ export function EmailSendModal({
                       onChange={(e) => {
                         if (e.target.checked) {
                           setSelectedEmails([...selectedEmails, additionalEmail.email]);
+                          if (isInvoice && additionalEmail.purpose === 'delivery_note') tickAllInvoiceAttachments();
                         } else {
                           setSelectedEmails(selectedEmails.filter(email => email !== additionalEmail.email));
                         }
@@ -269,8 +288,15 @@ export function EmailSendModal({
                         <p className="text-sm font-medium text-gray-900 truncate">
                           {additionalEmail.email}
                         </p>
-                        {additionalEmail.label && (
-                          <p className="text-xs text-gray-500">{additionalEmail.label}</p>
+                        {(additionalEmail.label || (additionalEmail.purpose && additionalEmail.purpose !== 'general')) && (
+                          <p className="text-xs text-gray-500">
+                            {additionalEmail.label}
+                            {additionalEmail.purpose && additionalEmail.purpose !== 'general' && (
+                              <span className="ml-1 px-1.5 py-0.5 bg-purple-100 text-purple-700 rounded">
+                                {EMAIL_PURPOSE_LABELS[additionalEmail.purpose]}
+                              </span>
+                            )}
+                          </p>
                         )}
                       </div>
                     </div>
@@ -346,6 +372,18 @@ export function EmailSendModal({
                   </p>
                 )}
               </div>
+
+              {hasAttachmentRecipients && (
+                <div className="bg-green-50 border border-green-200 rounded-lg p-3 mt-2 space-y-1">
+                  {routing.full.length > 0 && (
+                    <p className="text-sm text-green-800"><strong>Rechnung mit Anhängen an:</strong> {routing.full.join(', ')}</p>
+                  )}
+                  {routing.invoiceOnly.length > 0 && (
+                    <p className="text-sm text-green-800"><strong>Nur Rechnung an:</strong> {routing.invoiceOnly.join(', ')}</p>
+                  )}
+                  <p className="text-sm text-green-800"><strong>Nur Anhänge an:</strong> {routing.attachmentRecipients.join(', ')}</p>
+                </div>
+              )}
             </div>
           )}
           
@@ -359,8 +397,8 @@ export function EmailSendModal({
             <div className="space-y-3">
               {formatOptions.map((option) => {
                 const IconComponent = option.icon;
-                const isSelected = selectedFormats.includes(option.value);
-                const isDisabled = isFormatDisabled();
+                const isSelected = selectedFormats.includes(option.value) && !isFormatDisabled(option.value);
+                const isDisabled = isFormatDisabled(option.value);
                 
                 return (
                   <label
@@ -399,6 +437,14 @@ export function EmailSendModal({
               })}
             </div>
             
+            {embedOnly && (
+              <div className="mt-3 p-3 bg-blue-50 border border-blue-200 rounded-lg">
+                <p className="text-xs text-blue-800">
+                  Für diesen Kunden wird nur ZUGFeRD versendet; Anhänge werden in die E-Rechnung integriert.
+                </p>
+              </div>
+            )}
+
             {selectedFormats.length > 1 && (
               <div className="mt-3 p-3 bg-green-50 border border-green-200 rounded-lg">
                 <p className="text-xs text-green-800">
@@ -505,7 +551,7 @@ export function EmailSendModal({
             <div>
               <div className="flex items-center justify-between mb-3">
                 <h4 className="text-sm font-medium text-gray-900">
-                  {documentLabel}sanhänge ({selectedDocumentAttachmentIds.length} von {document.attachments.length} ausgewählt)
+                  {documentLabel}sanhänge ({currentSelectedAttachmentIds.length} von {document.attachments.length} ausgewählt)
                 </h4>
                 <button
                   onClick={() => {
