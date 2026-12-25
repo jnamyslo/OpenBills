@@ -95,6 +95,7 @@ export function EmailSendModal({
   };
 
   const routing = routeInvoiceRecipients(customer, [...selectedEmails, ...manualEmails.filter(e => e.trim())]);
+  const currentSelectedAttachmentIds = selectedDocumentAttachmentIds.filter(id => document.attachments?.some(att => att.id === id));
   const hasAttachmentRecipients = isInvoice && !isBulkMode && routing.attachmentRecipients.length > 0;
 
   // Anhänge-Adresse angehakt: alle Rechnungsanhänge mit auswählen (bereits gewählte bleiben)
@@ -122,7 +123,7 @@ export function EmailSendModal({
     }
     
     if (hasAttachmentRecipients) {
-      const attachmentCount = attachments.length + selectedDocumentAttachmentIds.length;
+      const attachmentCount = attachments.length + currentSelectedAttachmentIds.length;
       const routingError = validateInvoiceRouting(routing, attachmentCount);
       if (routingError) {
         alert(routingError);
@@ -548,7 +549,7 @@ export function EmailSendModal({
             <div>
               <div className="flex items-center justify-between mb-3">
                 <h4 className="text-sm font-medium text-gray-900">
-                  {documentLabel}sanhänge ({selectedDocumentAttachmentIds.length} von {document.attachments.length} ausgewählt)
+                  {documentLabel}sanhänge ({currentSelectedAttachmentIds.length} von {document.attachments.length} ausgewählt)
                 </h4>
                 <button
                   onClick={() => {
