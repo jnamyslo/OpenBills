@@ -1002,11 +1002,11 @@ export function CustomerManagement({ autoCreate }: CustomerManagementProps = {})
                             <div className="text-xs text-gray-500">{email.label}</div>
                           )}
                         </div>
-                        {email.purpose && email.purpose !== 'general' && (
-                          <span className="px-1.5 py-0.5 text-xs bg-purple-100 text-purple-700 rounded flex-shrink-0">
-                            {EMAIL_PURPOSE_LABELS[email.purpose]}
-                          </span>
-                        )}
+                        <span className={`px-1.5 py-0.5 text-xs rounded flex-shrink-0 ${
+                          (email.purpose ?? 'general') === 'general' ? 'bg-gray-100 text-gray-600' : 'bg-purple-100 text-purple-700'
+                        }`}>
+                          {EMAIL_PURPOSE_LABELS[email.purpose ?? 'general']}
+                        </span>
                         <button
                           type="button"
                           onClick={() => handleRemoveEmail(email.id)}
