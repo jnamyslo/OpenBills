@@ -1084,7 +1084,7 @@ export function CustomerManagement({ autoCreate }: CustomerManagementProps = {})
                 )}
                 <p className="text-xs text-gray-500 mt-2">
                   Ist für eine Verwendung keine Adresse hinterlegt, gelten die allgemeinen Adressen.{' '}
-                  Adressen mit der Verwendung „Anhänge“ werden nur genutzt, wenn Anhänge nicht in die E-Rechnung eingefügt werden können (z. B. Word-Dateien).
+                  Wird im Versanddialog eine Adresse mit der Verwendung „Anhänge“ angehakt, erhält sie nur die Anhänge; Adressen mit der Verwendung „Rechnung“ erhalten dann nur die Rechnung. Außerdem gehen Anhänge, die sich nicht in die E-Rechnung einfügen lassen (z. B. Word-Dateien), automatisch an diese Adresse.
                 </p>
               </div>
 
