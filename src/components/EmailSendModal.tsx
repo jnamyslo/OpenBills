@@ -94,7 +94,9 @@ export function EmailSendModal({
     setAttachments((prev: AttachmentFile[]) => prev.filter((att: AttachmentFile) => att.id !== id));
   };
 
-  const routing = routeInvoiceRecipients(customer, [...selectedEmails, ...manualEmails.filter(e => e.trim())]);
+  const routing = customer && !isBulkMode
+    ? routeInvoiceRecipients(customer, [...selectedEmails, ...manualEmails.filter(e => e.trim())])
+    : { full: [], invoiceOnly: [], attachmentRecipients: [] };
   const currentSelectedAttachmentIds = selectedDocumentAttachmentIds.filter(id => document.attachments?.some(att => att.id === id));
   const hasAttachmentRecipients = isInvoice && !isBulkMode && routing.attachmentRecipients.length > 0;
 
