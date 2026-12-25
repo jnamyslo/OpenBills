@@ -486,7 +486,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
       return;
     }
 
-    if (!customer.email) {
+    if (resolveRecipients(customer, 'invoice').length === 0) {
       alert('Kunde hat keine E-Mail-Adresse hinterlegt.');
       return;
     }

@@ -11,6 +11,7 @@ import { formatCurrency } from '../utils/formatters';
 import { EmailSendModal } from './EmailSendModal';
 import { isPlanError } from '../services/api';
 import { sendInvoiceRouted, separateMailNote } from '../utils/invoiceSend';
+import { resolveRecipients } from '../utils/mailRouting';
 import { releaseForOutput } from '../utils/releaseForOutput';
 import { notArchivedNote } from '../utils/archiveOutput';
 import { isOpenInvoice, isOverdueStatus } from '../utils/invoiceStatus';
@@ -62,7 +63,7 @@ export function Dashboard({ onNavigate }: DashboardProps) {
       return;
     }
 
-    if (!customer.email) {
+    if (resolveRecipients(customer, 'invoice').length === 0) {
       alert('Kunde hat keine E-Mail-Adresse hinterlegt.');
       return;
     }
