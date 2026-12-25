@@ -1,6 +1,6 @@
 import express from 'express';
 import { query } from '../database.js';
-import { sendInvoiceEmail, sendInvoiceEmailMultiFormat, sendReminderEmail, testEmailConnection } from '../services/emailService.js';
+import { sendInvoiceEmail, sendInvoiceEmailMultiFormat, sendAttachmentsEmail, sendReminderEmail, testEmailConnection } from '../services/emailService.js';
 import logger from '../utils/logger.js';
 import { stampDraftWatermark } from '../utils/draftWatermark.js';
 import { archiveSentFiles } from '../services/archiveService.js';
@@ -20,7 +20,7 @@ async function loadInvoiceStatus(invoiceId) {
 async function loadInvoiceMeta(invoiceId) {
   if (!invoiceId) return null;
   const result = await query(
-    `SELECT i.status, i.invoice_number, i.invoice_type, orig.invoice_number AS cancels_invoice_number
+    `SELECT i.status, i.invoice_number, i.invoice_type, i.customer_id, i.customer_name, orig.invoice_number AS cancels_invoice_number
      FROM invoices i LEFT JOIN invoices orig ON orig.id = i.cancels_invoice_id
      WHERE i.id = $1`,
     [invoiceId]
@@ -30,7 +30,13 @@ async function loadInvoiceMeta(invoiceId) {
   const mailTitle = row.invoice_type === 'cancellation'
     ? `Stornorechnung ${row.invoice_number}${row.cancels_invoice_number ? ` zu Rechnung ${row.cancels_invoice_number}` : ''}`
     : `Rechnung ${row.invoice_number}`;
-  return { status: row.status, mailTitle };
+  return {
+    status: row.status,
+    mailTitle,
+    invoiceNumber: row.invoice_number,
+    customerId: row.customer_id,
+    customerName: row.customer_name,
+  };
 }
 
 /** Archivdatei für eine versendete Rechnung; Dateinamen wie im Mailanhang (emailService). */
@@ -137,6 +143,47 @@ router.post('/send-invoice-multi', async (req, res) => {
       success: false, 
       message: 'Fehler beim E-Mail-Versand',
       error: error.message 
+    });
+  }
+});
+
+// Anlagen einer E-Rechnung als eigene Mail (kein Archivieren: die Rechnung selbst ist separat versendet)
+router.post('/send-attachments', async (req, res) => {
+  try {
+    const { customerEmails, invoiceData, attachments } = req.body;
+
+    if (!Array.isArray(customerEmails) || customerEmails.length === 0 || !Array.isArray(attachments) || attachments.length === 0 || !invoiceData) {
+      return res.status(400).json({
+        success: false,
+        message: 'Fehlende Parameter: customerEmails (Array), attachments (Array) und invoiceData sind erforderlich'
+      });
+    }
+
+    const meta = await loadInvoiceMeta(invoiceData.id);
+    if (!meta) {
+      return res.status(404).json({ success: false, message: 'Rechnung nicht gefunden' });
+    }
+    if (meta.status === 'draft') {
+      return res.status(400).json({ success: false, message: 'Für Entwürfe können keine Anlagen versendet werden. Bitte die Rechnung zuerst freigeben.' });
+    }
+
+    const companyResult = await query('SELECT primary_color, secondary_color FROM company WHERE id = 1');
+    const companySettings = companyResult.rows[0] || { primary_color: '#2563eb', secondary_color: '#64748b' };
+
+    await sendAttachmentsEmail(
+      customerEmails,
+      { id: invoiceData.id, invoiceNumber: meta.invoiceNumber, customerId: meta.customerId, customerName: meta.customerName, mailTitle: meta.mailTitle },
+      attachments.map(a => ({ name: a.name, content: a.content, contentType: a.contentType || 'application/octet-stream' })),
+      companySettings
+    );
+
+    res.json({ success: true, message: 'Anlagen erfolgreich per E-Mail versendet' });
+  } catch (error) {
+    logger.error('Fehler beim Versand der Anlagen:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Fehler beim Versand der Anlagen',
+      error: error.message
     });
   }
 });

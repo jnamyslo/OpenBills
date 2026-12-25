@@ -612,6 +612,17 @@ class ApiService {
     });
   }
 
+  async sendAttachmentsEmail(
+    customerEmails: string[],
+    invoiceData: Invoice,
+    attachments: EmailAttachment[]
+  ): Promise<MailSendResult> {
+    return this.request('/email/send-attachments', {
+      method: 'POST',
+      body: JSON.stringify({ customerEmails, invoiceData, attachments }),
+    });
+  }
+
   async sendReminderEmail(
     invoiceId: string,
     stage: number,
