@@ -4,7 +4,7 @@ import { X, Mail, FileText, Send, Plus, Trash2, Upload, CheckCircle } from 'luci
 import { CustomerEmail, Invoice, Quote } from '../types';
 import { AttachmentFile, formatFileSize, getFileIcon, validateFile } from '../utils/fileUtils';
 import { generateUUID } from '../utils/uuid';
-import { EMAIL_PURPOSE_LABELS, resolveRecipients, standardEmails } from '../utils/mailRouting';
+import { EMAIL_PURPOSE_LABELS, resolveRecipients, routeInvoiceRecipients, standardEmails, validateInvoiceRouting } from '../utils/mailRouting';
 
 interface EmailSendModalProps {
   isOpen: boolean;
@@ -94,6 +94,15 @@ export function EmailSendModal({
     setAttachments((prev: AttachmentFile[]) => prev.filter((att: AttachmentFile) => att.id !== id));
   };
 
+  const routing = routeInvoiceRecipients(customer, [...selectedEmails, ...manualEmails.filter(e => e.trim())]);
+  const hasAttachmentRecipients = isInvoice && !isBulkMode && routing.attachmentRecipients.length > 0;
+
+  // Anhänge-Adresse angehakt: alle Rechnungsanhänge mit auswählen (bereits gewählte bleiben)
+  const tickAllInvoiceAttachments = () => {
+    const allIds = (document.attachments ?? []).map(att => att.id);
+    setSelectedDocumentAttachmentIds(prev => [...prev, ...allIds.filter(id => !prev.includes(id))]);
+  };
+
   const handleSend = () => {
     const finalManualEmails = manualEmails.filter(email => email.trim() !== '');
     const totalEmailCount = selectedEmails.length + finalManualEmails.length;
@@ -112,6 +121,15 @@ export function EmailSendModal({
       }
     }
     
+    if (hasAttachmentRecipients) {
+      const attachmentCount = attachments.length + selectedDocumentAttachmentIds.length;
+      const routingError = validateInvoiceRouting(routing, attachmentCount);
+      if (routingError) {
+        alert(routingError);
+        return;
+      }
+    }
+
     onSend(selectedFormats, showCustomText ? customText : undefined, attachments, selectedDocumentAttachmentIds, selectedEmails, finalManualEmails);
   };
 
@@ -254,6 +272,7 @@ export function EmailSendModal({
                       onChange={(e) => {
                         if (e.target.checked) {
                           setSelectedEmails([...selectedEmails, additionalEmail.email]);
+                          if (isInvoice && additionalEmail.purpose === 'delivery_note') tickAllInvoiceAttachments();
                         } else {
                           setSelectedEmails(selectedEmails.filter(email => email !== additionalEmail.email));
                         }
@@ -350,6 +369,18 @@ export function EmailSendModal({
                   </p>
                 )}
               </div>
+
+              {hasAttachmentRecipients && (
+                <div className="bg-green-50 border border-green-200 rounded-lg p-3 mt-2 space-y-1">
+                  {routing.full.length > 0 && (
+                    <p className="text-sm text-green-800"><strong>Rechnung mit Anhängen an:</strong> {routing.full.join(', ')}</p>
+                  )}
+                  {routing.invoiceOnly.length > 0 && (
+                    <p className="text-sm text-green-800"><strong>Nur Rechnung an:</strong> {routing.invoiceOnly.join(', ')}</p>
+                  )}
+                  <p className="text-sm text-green-800"><strong>Nur Anhänge an:</strong> {routing.attachmentRecipients.join(', ')}</p>
+                </div>
+              )}
             </div>
           )}
           
