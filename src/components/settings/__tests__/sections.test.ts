@@ -48,6 +48,10 @@ describe('Feldzuordnung', () => {
     expect(SETTINGS_SECTIONS.flatMap((s) => s.fields)).not.toContain('showCombinedDropdowns');
   });
 
+  it('eRechnung speichert attachmentEmbedMode über ihre Speichern-Leiste', () => {
+    expect(SETTINGS_SECTIONS.find((s) => s.id === 'erechnung')?.fields).toEqual(['attachmentEmbedMode']);
+  });
+
   it('Rubriken in Reihenfolge Firma, Dokumente, System', () => {
     const groups = [...new Set(SETTINGS_SECTIONS.map((s) => s.group))];
     expect(groups).toEqual(['Firma', 'Dokumente', 'System']);

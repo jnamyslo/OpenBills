@@ -322,6 +322,9 @@ export interface JobInvoiceGeneration {
 // Company Types
 // ============================================================================
 
+/** Wie Anhänge in die E-Rechnung kommen: als Seiten hinter der Rechnung oder als PDF/A-3-Dateianhänge. */
+export type AttachmentEmbedMode = 'pages' | 'files';
+
 export type Locale = 'de-DE' | 'en-US' | 'fr-FR' | 'es-ES';
 
 export interface PaymentInformation {
@@ -376,6 +379,7 @@ export interface Company extends ReminderSettings, CompanyHeader {
   discountsEnabled?: boolean;
   showCombinedDropdowns?: boolean;
   isSmallBusiness?: boolean;
+  attachmentEmbedMode?: AttachmentEmbedMode;
   // Payment settings
   defaultPaymentDays?: number;
   immediatePaymentClause?: string;
