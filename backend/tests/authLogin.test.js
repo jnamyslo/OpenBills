@@ -133,7 +133,7 @@ describe.skipIf(!hasDb)('POST /api/auth/login und Co.', () => {
     expect(results.filter((r) => r.status === 429).length).toBeGreaterThanOrEqual(5);
   });
 
-  it('10 Fehlversuche -> 423, danach auch korrektes Passwort -> 423', async () => {
+  it('10 Fehlversuche sperren das Konto, danach scheitert auch das korrekte Passwort neutral mit 401', async () => {
     await makeUser();
     for (let i = 1; i <= 10; i += 1) {
       await pool.query('DELETE FROM rate_limits');
@@ -142,9 +142,57 @@ describe.skipIf(!hasDb)('POST /api/auth/login und Co.', () => {
     }
     await pool.query('DELETE FROM rate_limits');
     const res = await post('/api/auth/login', { email: 'max@firma.de', password: PASSWORD });
-    expect(res.status).toBe(423);
-    expect(res.body).toEqual({ error: 'Konto vorübergehend gesperrt', code: 'ACCOUNT_LOCKED' });
+    expect(res.status).toBe(401);
+    expect(res.body).toEqual({ error: 'E-Mail oder Passwort falsch' });
+    expect(res.headers['set-cookie']).toBeUndefined();
     expect(await waitForAudit('auth.locked')).toHaveLength(1);
+  });
+
+  describe('gesperrtes Konto', () => {
+    const lockFor = (userId, interval) => pool.query(
+      `UPDATE users SET locked_until = now() + $2::interval WHERE id = $1`, [userId, interval]
+    );
+
+    it('verrät mit einem korrekten Passwort nichts: gleiche Antwort wie bei falschem Passwort', async () => {
+      const user = await makeUser();
+      await lockFor(user.id, '10 minutes');
+      const wrong = await post('/api/auth/login', { email: 'max@firma.de', password: WRONG });
+      const right = await post('/api/auth/login', { email: 'max@firma.de', password: PASSWORD });
+      expect(right.status).toBe(wrong.status);
+      expect(right.body).toEqual(wrong.body);
+      expect(right.headers['set-cookie']).toBeUndefined();
+      const { rows } = await pool.query('SELECT count(*)::int AS n FROM sessions');
+      expect(rows[0].n).toBe(0);
+    });
+
+    it('protokolliert den Versuch als gesperrt', async () => {
+      const user = await makeUser();
+      await lockFor(user.id, '10 minutes');
+      await post('/api/auth/login', { email: 'max@firma.de', password: PASSWORD });
+      const rows = await waitForAudit('auth.login_failed');
+      expect(rows).toHaveLength(1);
+      expect(rows[0].details).toEqual({ reason: 'locked' });
+    });
+
+    it('Versuche während der Sperre verlängern sie nicht', async () => {
+      const user = await makeUser();
+      await lockFor(user.id, '5 minutes');
+      const { rows: [before] } = await pool.query('SELECT locked_until FROM users WHERE id = $1', [user.id]);
+      for (let i = 1; i <= 12; i += 1) {
+        await pool.query('DELETE FROM rate_limits');
+        await post('/api/auth/login', { email: 'max@firma.de', password: WRONG });
+      }
+      const { rows: [after] } = await pool.query('SELECT locked_until, failed_login_count FROM users WHERE id = $1', [user.id]);
+      expect(after.locked_until.getTime()).toBe(before.locked_until.getTime());
+      expect(after.failed_login_count).toBe(0);
+    });
+
+    it('nach Ablauf der Sperre funktioniert der Login wieder', async () => {
+      const user = await makeUser();
+      await lockFor(user.id, '-1 minute');
+      const res = await post('/api/auth/login', { email: 'max@firma.de', password: PASSWORD });
+      expect(res.status).toBe(200);
+    });
   });
 
   describe('mit TOTP', () => {
