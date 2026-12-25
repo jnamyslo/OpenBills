@@ -18,7 +18,12 @@ export interface SendInvoiceRoutedParams {
   company: Company;
   customer: Customer;
   formats: InvoiceFormat[];
+  /** Gruppe „voll“: Rechnung mit Anhängen. */
   recipients: string[];
+  /** Gruppe „nur Rechnung“: Rechnung ohne Anhänge (nur mit `attachmentRecipients`). */
+  invoiceOnlyRecipients?: string[];
+  /** Gruppe „nur Anhänge“: eigene Mail mit allen Anhängen, ohne Rechnung. */
+  attachmentRecipients?: string[];
   customText?: string;
   attachments: Attachment[];
 }
@@ -96,7 +101,10 @@ async function renderWithAttachments(p: SendInvoiceRoutedParams) {
   }
 }
 
-export async function sendInvoiceRouted(p: SendInvoiceRoutedParams): Promise<SendInvoiceRoutedResult> {
+async function sendToFullGroup(
+  p: SendInvoiceRoutedParams,
+  separateFallback: boolean
+): Promise<SendInvoiceRoutedResult> {
   const { invoice, customer, attachments } = p;
 
   if (!customer.embedAttachments || attachments.length === 0) {
@@ -115,7 +123,7 @@ export async function sendInvoiceRouted(p: SendInvoiceRoutedParams): Promise<Sen
   const { invoiceFormats, included, rest } = await renderWithAttachments(p);
   const embedded = included > 0;
 
-  const deliveryNoteEmails = rest.length > 0 ? purposeEmails(customer, 'delivery_note') : [];
+  const deliveryNoteEmails = separateFallback && rest.length > 0 ? purposeEmails(customer, 'delivery_note') : [];
   const separate = deliveryNoteEmails.length > 0;
   const looseAttachments = separate ? [] : rest;
 
@@ -136,6 +144,62 @@ export async function sendInvoiceRouted(p: SendInvoiceRoutedParams): Promise<Sen
     fellBack: rest.length > 0,
     separateRecipients: separateMail === 'none' ? [] : deliveryNoteEmails,
   };
+}
+
+function withDeliveredNote(message: string, delivered: string[]): Error {
+  return new Error(`${message} – Die Rechnung wurde bereits an ${delivered.join(', ')} versendet.`);
+}
+
+async function sendInvoiceOnlyGroup(p: SendInvoiceRoutedParams, recipients: string[]): Promise<MailSendResult> {
+  const formats = p.customer.embedAttachments ? (['zugferd'] as InvoiceFormat[]) : p.formats;
+  const invoiceFormats = await renderFormats(p, formats);
+  return apiService.sendInvoiceEmailMultiFormat(recipients, invoiceFormats, p.invoice, p.customText, []);
+}
+
+async function sendInGroups(
+  p: SendInvoiceRoutedParams,
+  invoiceOnly: string[],
+  attachmentRecipients: string[]
+): Promise<SendInvoiceRoutedResult> {
+  const delivered: string[] = [];
+  const results: MailSendResult[] = [];
+  let embedded = false;
+  let fellBack = false;
+
+  if (p.recipients.length > 0) {
+    const full = await sendToFullGroup(p, false);
+    if (!full.result.success) return full;
+    delivered.push(...p.recipients);
+    results.push(full.result);
+    ({ embedded, fellBack } = full);
+  }
+
+  if (invoiceOnly.length > 0) {
+    let result: MailSendResult;
+    try {
+      result = await sendInvoiceOnlyGroup(p, invoiceOnly);
+    } catch (error) {
+      if (delivered.length === 0) throw error;
+      throw withDeliveredNote(error instanceof Error ? error.message : String(error), delivered);
+    }
+    if (!result.success) {
+      if (delivered.length > 0) throw withDeliveredNote(result.message, delivered);
+      return { result, separateMail: 'none', embedded, fellBack, separateRecipients: [] };
+    }
+    delivered.push(...invoiceOnly);
+    results.push(result);
+  }
+
+  const last = results[results.length - 1];
+  const result = results.some((r) => r.archived === false) ? { ...last, archived: false } : last;
+  const separateMail = await sendSeparately(attachmentRecipients, p.invoice, p.attachments);
+  return { result, separateMail, embedded, fellBack, separateRecipients: attachmentRecipients };
+}
+
+export async function sendInvoiceRouted(p: SendInvoiceRoutedParams): Promise<SendInvoiceRoutedResult> {
+  const attachmentRecipients = p.attachmentRecipients ?? [];
+  if (attachmentRecipients.length === 0) return sendToFullGroup(p, true);
+  return sendInGroups(p, p.invoiceOnlyRecipients ?? [], attachmentRecipients);
 }
 
 export function separateMailNote(

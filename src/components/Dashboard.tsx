@@ -11,7 +11,7 @@ import { formatCurrency } from '../utils/formatters';
 import { EmailSendModal } from './EmailSendModal';
 import { isPlanError } from '../services/api';
 import { sendInvoiceRouted, separateMailNote } from '../utils/invoiceSend';
-import { resolveRecipients } from '../utils/mailRouting';
+import { resolveRecipients, routeInvoiceRecipients, validateInvoiceRouting } from '../utils/mailRouting';
 import { releaseForOutput } from '../utils/releaseForOutput';
 import { notArchivedNote } from '../utils/archiveOutput';
 import { isOpenInvoice, isOverdueStatus } from '../utils/invoiceStatus';
@@ -129,6 +129,13 @@ export function Dashboard({ onNavigate }: DashboardProps) {
         }
       }
 
+      const routing = routeInvoiceRecipients(customer, allEmails);
+      const routingError = validateInvoiceRouting(routing, processedAttachments.length);
+      if (routingError) {
+        alert(routingError);
+        return;
+      }
+
       // Entwürfe werden vor dem Versand freigegeben (zählt gegen das Plan-Kontingent),
       // damit der Kunde kein Dokument mit Wasserzeichen erhält.
       const invoiceToSend = emailModal.invoice;
@@ -138,7 +145,9 @@ export function Dashboard({ onNavigate }: DashboardProps) {
           company,
           customer,
           formats,
-          recipients: allEmails,
+          recipients: routing.full,
+          invoiceOnlyRecipients: routing.invoiceOnly,
+          attachmentRecipients: routing.attachmentRecipients,
           customText,
           attachments: processedAttachments
         });
@@ -160,7 +169,11 @@ export function Dashboard({ onNavigate }: DashboardProps) {
         ? ` mit ${attachments.length} zusätzlichen Anhang${attachments.length > 1 ? 'en' : ''}`
         : '';
       
-      alert(`Rechnung erfolgreich per E-Mail versendet! (${formatLabels.join(', ')})${attachmentInfo}${sent.embedded ? ' – Anhänge in die PDF eingefügt' : ''}${separateMailNote(sent)}${notArchivedNote(sent.result.archived === false ? 1 : 0)}`);
+      const attachmentsSentNote = routing.attachmentRecipients.length > 0 && sent.separateMail === 'sent'
+        ? ` – Anhänge separat an ${routing.attachmentRecipients.join(', ')} versendet.`
+        : '';
+
+      alert(`Rechnung erfolgreich per E-Mail versendet! (${formatLabels.join(', ')})${attachmentInfo}${sent.embedded ? ' – Anhänge in die PDF eingefügt' : ''}${separateMailNote(sent)}${attachmentsSentNote}${notArchivedNote(sent.result.archived === false ? 1 : 0)}`);
       
       // Close email dialog
       setEmailModal({ isOpen: false, invoice: null, customer: null });

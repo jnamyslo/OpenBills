@@ -27,7 +27,7 @@ import { base64ToBlob } from '../utils/blobUtils';
 import { releaseForOutput } from '../utils/releaseForOutput';
 import { archiveOutput, notArchivedNote } from '../utils/archiveOutput';
 import { clearCreateRoute } from '../utils/quickActions';
-import { resolveRecipients } from '../utils/mailRouting';
+import { resolveRecipients, routeInvoiceRecipients, validateInvoiceRouting } from '../utils/mailRouting';
 import { sendInvoiceRouted, separateMailNote } from '../utils/invoiceSend';
 
 interface InvoiceManagementProps {
@@ -562,6 +562,14 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
               }
             }
 
+            const routing = routeInvoiceRecipients(customer, recipients);
+            const routingError = validateInvoiceRouting(routing, processedAttachments.length);
+            if (routingError) {
+              logger.warn(`Versand von ${invoice.invoiceNumber} nicht möglich: ${routingError}`);
+              errorCount++;
+              continue;
+            }
+
             // Entwürfe werden vor dem Versand freigegeben (zählt gegen das Plan-Kontingent),
             // damit der Kunde kein Dokument mit Wasserzeichen erhält.
             const sent = await releaseForOutput(invoice, status => updateInvoice(invoice.id, { status }), async released => {
@@ -570,7 +578,9 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
                 company,
                 customer,
                 formats,
-                recipients,
+                recipients: routing.full,
+                invoiceOnlyRecipients: routing.invoiceOnly,
+                attachmentRecipients: routing.attachmentRecipients,
                 customText,
                 attachments: processedAttachments
               });
@@ -665,6 +675,13 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
         return;
       }
 
+      const routing = routeInvoiceRecipients(customer, allEmails);
+      const routingError = validateInvoiceRouting(routing, processedAttachments.length);
+      if (routingError) {
+        alert(routingError);
+        return;
+      }
+
       // Entwürfe werden vor dem Versand freigegeben (zählt gegen das Plan-Kontingent),
       // damit der Kunde kein Dokument mit Wasserzeichen erhält.
       const invoiceToSend = emailModal.invoice;
@@ -674,7 +691,9 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
           company,
           customer,
           formats,
-          recipients: allEmails,
+          recipients: routing.full,
+          invoiceOnlyRecipients: routing.invoiceOnly,
+          attachmentRecipients: routing.attachmentRecipients,
           customText,
           attachments: processedAttachments
         });
@@ -696,7 +715,11 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
         ? ` mit ${attachments.length} zusätzlichen Anhang${attachments.length > 1 ? 'en' : ''}`
         : '';
       
-      alert(`Rechnung erfolgreich per E-Mail versendet! (${formatLabels.join(', ')})${attachmentInfo}${sent.embedded ? ' – Anhänge in die PDF eingefügt' : ''}${separateMailNote(sent)}${demoMailNote()}${notArchivedNote(sent.result.archived === false ? 1 : 0)}`);
+      const attachmentsSentNote = routing.attachmentRecipients.length > 0 && sent.separateMail === 'sent'
+        ? ` – Anhänge separat an ${routing.attachmentRecipients.join(', ')} versendet.`
+        : '';
+
+      alert(`Rechnung erfolgreich per E-Mail versendet! (${formatLabels.join(', ')})${attachmentInfo}${sent.embedded ? ' – Anhänge in die PDF eingefügt' : ''}${separateMailNote(sent)}${attachmentsSentNote}${demoMailNote()}${notArchivedNote(sent.result.archived === false ? 1 : 0)}`);
       
       // Close email dialog
       setEmailModal({ isOpen: false, invoice: null, customer: null, isBulkMode: false, bulkInvoices: [] });

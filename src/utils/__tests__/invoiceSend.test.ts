@@ -298,6 +298,139 @@ describe('sendInvoiceRouted (Modus pages)', () => {
   });
 });
 
+describe('sendInvoiceRouted (Gruppen nach Adress-Verwendung)', () => {
+  const groups = { recipients: ['voll@x.de'], invoiceOnlyRecipients: ['buero@x.de'], attachmentRecipients: ['lager@x.de'] };
+  const run = (over = {}, c: Partial<Customer> = {}) => sendInvoiceRouted(params(customer(c), { ...groups, ...over }));
+
+  it('drei Gruppen: Rechnung mit Anhängen, Rechnung ohne Anhänge, Anhänge-Mail in dieser Reihenfolge', async () => {
+    const r = await run();
+
+    expect(multiMock).toHaveBeenCalledTimes(2);
+    expect(separateMock).toHaveBeenCalledTimes(1);
+    expect(multiMock.mock.calls[0][0]).toEqual(['voll@x.de']);
+    expect(multiMock.mock.calls[1][0]).toEqual(['buero@x.de']);
+    expect(separateMock).toHaveBeenCalledWith(['lager@x.de'], invoice, attachments);
+    expect(multiMock.mock.invocationCallOrder[0]).toBeLessThan(multiMock.mock.invocationCallOrder[1]);
+    expect(multiMock.mock.invocationCallOrder[1]).toBeLessThan(separateMock.mock.invocationCallOrder[0]);
+
+    expect(pdfMock).toHaveBeenCalledTimes(2);
+    expect(pdfMock.mock.calls[0][1]).toMatchObject({ format: 'zugferd', embeddedFiles: attachments });
+    expect(pdfMock.mock.calls[1][1]).not.toHaveProperty('embeddedFiles');
+    expect(pdfMock.mock.calls[1][1]).not.toHaveProperty('appendedFiles');
+    expect(multiMock.mock.calls[0][4]).toEqual([]);
+    expect(multiMock.mock.calls[1][4]).toEqual([]);
+    expect(r).toMatchObject({
+      separateMail: 'sent',
+      embedded: true,
+      fellBack: false,
+      separateRecipients: ['lager@x.de'],
+    });
+    expect(r.result.success).toBe(true);
+  });
+
+  it('nur Rechnung + Anhänge-Adresse: zwei Aufrufe, kein Zusammenführen, Anhänge nur in der Anhänge-Mail', async () => {
+    const r = await run({ recipients: [] });
+
+    expect(classifyMock).not.toHaveBeenCalled();
+    expect(pdfMock).toHaveBeenCalledTimes(1);
+    expect(pdfMock.mock.calls[0][1]).not.toHaveProperty('embeddedFiles');
+    expect(pdfMock.mock.calls[0][1]).not.toHaveProperty('appendedFiles');
+    expect(multiMock).toHaveBeenCalledTimes(1);
+    expect(multiMock.mock.calls[0][0]).toEqual(['buero@x.de']);
+    expect(multiMock.mock.calls[0][4]).toEqual([]);
+    expect(separateMock).toHaveBeenCalledWith(['lager@x.de'], invoice, attachments);
+    expect(r).toMatchObject({ separateMail: 'sent', embedded: false, fellBack: false, separateRecipients: ['lager@x.de'] });
+  });
+
+  it('Rechnung-ohne-Anhänge-Gruppe bei Kunde ohne Einfüge-Option: gewählte Formate', async () => {
+    await run({}, { embedAttachments: false });
+
+    expect(multiMock).toHaveBeenCalledTimes(2);
+    expect(multiMock.mock.calls[0][4]).toEqual(attachments);
+    expect(multiMock.mock.calls[1][1].map((f) => f.format)).toEqual(['zugferd', 'xrechnung']);
+    expect(multiMock.mock.calls[1][4]).toEqual([]);
+    expect(separateMock).toHaveBeenCalledWith(['lager@x.de'], invoice, attachments);
+  });
+
+  it('Einfüge-Kunde mit zugferd + xrechnung: Gruppe nur Rechnung bekommt nur zugferd', async () => {
+    await run({ recipients: [] });
+
+    expect(multiMock.mock.calls[0][1].map((f) => f.format)).toEqual(['zugferd']);
+    expect(pdfMock.mock.calls.map((c) => c[1].format)).toEqual(['zugferd']);
+  });
+
+  it('Nicht Zusammenführbares hängt lose an der Mail der vollen Gruppe, kein Fallback-Versand', async () => {
+    classifyMock.mockResolvedValue({ mergeable: [pdfFile], separate: [docxFile] });
+    const r = await run(
+      { company: pagesCompany, attachments: [pdfFile, docxFile], invoiceOnlyRecipients: [] }
+    );
+
+    expect(multiMock).toHaveBeenCalledTimes(1);
+    expect(multiMock.mock.calls[0][4]).toEqual([docxFile]);
+    expect(separateMock).toHaveBeenCalledTimes(1);
+    expect(separateMock).toHaveBeenCalledWith(['lager@x.de'], invoice, [pdfFile, docxFile]);
+    expect(r).toMatchObject({ separateMail: 'sent', embedded: true, fellBack: true, separateRecipients: ['lager@x.de'] });
+  });
+
+  it('Rechnungsmail der Gruppe nur Rechnung wirft: keine Anhänge-Mail, Meldung nennt bereits belieferte Adressen', async () => {
+    multiMock.mockResolvedValueOnce({ success: true, message: 'ok' });
+    multiMock.mockRejectedValueOnce(new Error('smtp down'));
+
+    const error = await run().catch((e: Error) => e);
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain('smtp down');
+    expect((error as Error).message).toContain('voll@x.de');
+    expect(separateMock).not.toHaveBeenCalled();
+    expect(multiMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('Rechnungsmail der Gruppe nur Rechnung liefert success=false: Fehler mit belieferten Adressen', async () => {
+    multiMock.mockResolvedValueOnce({ success: true, message: 'ok' });
+    multiMock.mockResolvedValueOnce({ success: false, message: 'rejected' });
+
+    await expect(run()).rejects.toThrow(/rejected.*voll@x\.de/);
+    expect(separateMock).not.toHaveBeenCalled();
+  });
+
+  it('erste Rechnungsmail schlägt fehl: nichts weiter gesendet, Fehler unverändert', async () => {
+    multiMock.mockRejectedValueOnce(new Error('smtp down'));
+
+    await expect(run()).rejects.toThrow(/^smtp down$/);
+    expect(multiMock).toHaveBeenCalledTimes(1);
+    expect(separateMock).not.toHaveBeenCalled();
+  });
+
+  it('erste Rechnungsmail success=false: Ergebnis zurück, nichts weiter gesendet', async () => {
+    multiMock.mockResolvedValueOnce({ success: false, message: 'rejected' });
+    const r = await run();
+
+    expect(r.result.success).toBe(false);
+    expect(r.separateMail).toBe('none');
+    expect(multiMock).toHaveBeenCalledTimes(1);
+    expect(separateMock).not.toHaveBeenCalled();
+  });
+
+  it('Anhänge-Mail wirft: failed, Rechnungen nur je einmal gesendet', async () => {
+    separateMock.mockRejectedValueOnce(new Error('smtp down'));
+    const r = await run();
+
+    expect(r).toMatchObject({ separateMail: 'failed', separateRecipients: ['lager@x.de'] });
+    expect(r.result.success).toBe(true);
+    expect(multiMock).toHaveBeenCalledTimes(2);
+    expect(separateMock).toHaveBeenCalledTimes(1);
+    expect(errorLog).toHaveBeenCalledTimes(1);
+  });
+
+  it('archived:false einer Rechnungsmail bleibt im Ergebnis sichtbar', async () => {
+    multiMock.mockResolvedValueOnce({ success: true, message: 'ok', archived: false });
+    multiMock.mockResolvedValueOnce({ success: true, message: 'ok', archived: true });
+    const r = await run();
+
+    expect(r.result.archived).toBe(false);
+  });
+});
+
 describe('separateMailNote', () => {
   const none = { separateMail: 'none' as const, embedded: false, fellBack: false, separateRecipients: [] };
 
