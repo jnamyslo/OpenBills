@@ -6,6 +6,7 @@ import logger from '../utils/logger';
 import { usePlan } from '../context/PlanContext';
 import { Mail, Send, Settings, TestTube, RefreshCw, Search, Calendar, User, FileText, CheckCircle, XCircle, Clock, AlertTriangle, Eye, X, TrendingUp, Database, Lock } from 'lucide-react';
 import { PasswordInput } from './PasswordInput';
+import { EmailBodyPreview } from './EmailBodyPreview';
 
 interface EmailHistoryItem {
   id: string;
@@ -1029,10 +1030,7 @@ export function EmailManagement({ onClose, embedded = false }: EmailManagementPr
                   {selectedEmail.body_html && (
                     <div>
                       <label className="text-sm font-medium text-gray-500 mb-2 block">E-Mail-Inhalt:</label>
-                      <div 
-                        className="border border-gray-200 rounded-lg p-4 bg-gray-50 max-h-96 overflow-y-auto"
-                        dangerouslySetInnerHTML={{ __html: selectedEmail.body_html }}
-                      />
+                      <EmailBodyPreview html={selectedEmail.body_html} />
                     </div>
                   )}
                 </div>

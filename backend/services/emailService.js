@@ -13,8 +13,8 @@ const __dirname = dirname(__filename);
 // Escape HTML special characters to prevent HTML injection when embedding
 // user-supplied text (e.g. customText) into outbound email HTML.
 export const escapeHtml = (text) => {
-  if (!text) return text;
-  return text
+  if (text === null || text === undefined) return text;
+  return String(text)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -411,7 +411,7 @@ export const sendInvoiceEmailMultiFormat = async (customerEmail, invoiceFormats,
 </head>
 <body>
   <div class="header">
-    <h1>Rechnung ${invoiceData.invoiceNumber}</h1>
+    <h1>Rechnung ${escapeHtml(invoiceData.invoiceNumber)}</h1>
   </div>
   
   <div class="content">
@@ -424,14 +424,14 @@ export const sendInvoiceEmailMultiFormat = async (customerEmail, invoiceFormats,
     ` : ''}
     
     <p style="margin: 25px 0;">
-      anbei erhalten Sie die Rechnung <strong>${invoiceData.invoiceNumber}</strong> über einen Betrag von <strong>${invoiceData.total.toFixed(2).replace('.', ',')} €</strong>.
+      anbei erhalten Sie die Rechnung <strong>${escapeHtml(invoiceData.invoiceNumber)}</strong> über einen Betrag von <strong>${invoiceData.total.toFixed(2).replace('.', ',')} €</strong>.
     </p>
     
     <div class="invoice-details">
       <table>
         <tr>
           <td>Rechnungsnummer:</td>
-          <td><strong>${invoiceData.invoiceNumber}</strong></td>
+          <td><strong>${escapeHtml(invoiceData.invoiceNumber)}</strong></td>
         </tr>
         <tr>
           <td>Rechnungsdatum:</td>
@@ -488,7 +488,7 @@ export const sendInvoiceEmailMultiFormat = async (customerEmail, invoiceFormats,
   <div class="footer">
     <p style="margin: 5px 0;">Bei Fragen stehen wir Ihnen gerne zur Verfügung.</p>
     <p style="margin: 5px 0;">Mit freundlichen Grüßen</p>
-    <p style="margin: 5px 0;"><strong>${senderInfo.name}</strong></p>
+    <p style="margin: 5px 0;"><strong>${escapeHtml(senderInfo.name)}</strong></p>
   </div>
 </body>
 </html>
@@ -625,7 +625,7 @@ export const sendInvoiceEmail = async (customerEmail, invoicePDF, invoiceData, f
     // Build email HTML content
     let emailHTML = `
       <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-        <h2>Rechnung ${invoiceData.invoiceNumber}</h2>
+        <h2>Rechnung ${escapeHtml(invoiceData.invoiceNumber)}</h2>
         
         <p>Sehr geehrte Damen und Herren,</p>`;
     
@@ -638,11 +638,11 @@ export const sendInvoiceEmail = async (customerEmail, invoicePDF, invoiceData, f
     }
     
     emailHTML += `
-        <p>anbei erhalten Sie die Rechnung ${invoiceData.invoiceNumber} über einen Betrag von <strong>€${invoiceData.total.toFixed(2)}</strong>.</p>
+        <p>anbei erhalten Sie die Rechnung ${escapeHtml(invoiceData.invoiceNumber)} über einen Betrag von <strong>€${invoiceData.total.toFixed(2)}</strong>.</p>
         
         <div style="background-color: #f9f9f9; padding: 15px; border-radius: 5px; margin: 20px 0;">
           <h3 style="margin-top: 0;">Rechnungsdetails:</h3>
-          <p><strong>Rechnungsnummer:</strong> ${invoiceData.invoiceNumber}</p>
+          <p><strong>Rechnungsnummer:</strong> ${escapeHtml(invoiceData.invoiceNumber)}</p>
           <p><strong>Rechnungsdatum:</strong> ${new Date(invoiceData.issueDate).toLocaleDateString('de-DE')}</p>
           <p><strong>Fälligkeitsdatum:</strong> ${(() => {
             const issueDate = new Date(invoiceData.issueDate);
@@ -689,7 +689,7 @@ export const sendInvoiceEmail = async (customerEmail, invoicePDF, invoiceData, f
         <p>Bei Fragen stehen wir Ihnen gerne zur Verfügung.</p>
         
         <p>Mit freundlichen Grüßen<br>
-        ${senderInfo.name || 'Ihr Team'}</p>
+        ${escapeHtml(senderInfo.name || 'Ihr Team')}</p>
         
         <hr style="margin-top: 30px; border: none; border-top: 1px solid #eee;">
         <p style="font-size: 12px; color: #666;">
@@ -941,7 +941,7 @@ Angebot ablehnen: ${responseLink}/ablehnen` : '');
 </head>
 <body>
   <div class="header">
-    <h1>Angebot ${quoteData.quoteNumber}</h1>
+    <h1>Angebot ${escapeHtml(quoteData.quoteNumber)}</h1>
   </div>
   
   <div class="content">
@@ -954,14 +954,14 @@ Angebot ablehnen: ${responseLink}/ablehnen` : '');
     ` : ''}
     
     <p style="margin: 25px 0;">
-      anbei erhalten Sie unser Angebot <strong>${quoteData.quoteNumber}</strong> über einen Betrag von <strong>${quoteData.total.toFixed(2).replace('.', ',')} €</strong>.
+      anbei erhalten Sie unser Angebot <strong>${escapeHtml(quoteData.quoteNumber)}</strong> über einen Betrag von <strong>${quoteData.total.toFixed(2).replace('.', ',')} €</strong>.
     </p>
     
     <div class="quote-details">
       <table>
         <tr>
           <td>Angebotsnummer:</td>
-          <td><strong>${quoteData.quoteNumber}</strong></td>
+          <td><strong>${escapeHtml(quoteData.quoteNumber)}</strong></td>
         </tr>
         <tr>
           <td>Angebotsdatum:</td>
@@ -1002,7 +1002,7 @@ Angebot ablehnen: ${responseLink}/ablehnen` : '');
   <div class="footer">
     <p style="margin: 5px 0;">Bei Fragen stehen wir Ihnen gerne zur Verfügung.</p>
     <p style="margin: 5px 0;">Mit freundlichen Grüßen</p>
-    <p style="margin: 5px 0;"><strong>${senderInfo.name}</strong></p>
+    <p style="margin: 5px 0;"><strong>${escapeHtml(senderInfo.name)}</strong></p>
   </div>
 </body>
 </html>
@@ -1245,7 +1245,7 @@ export const sendReminderEmail = async (customerEmails, reminderPDF, invoiceData
       <table>
         <tr>
           <td>Rechnungsnummer:</td>
-          <td><strong>${invoiceData.invoiceNumber}</strong></td>
+          <td><strong>${escapeHtml(invoiceData.invoiceNumber)}</strong></td>
         </tr>
         <tr>
           <td>Rechnungsdatum:</td>
@@ -1274,7 +1274,7 @@ export const sendReminderEmail = async (customerEmails, reminderPDF, invoiceData
     </div>
     
     <p style="margin: 25px 0;">
-      Bitte überweisen Sie den Betrag unter Angabe der Rechnungsnummer <strong>${invoiceData.invoiceNumber}</strong> auf unser Konto.
+      Bitte überweisen Sie den Betrag unter Angabe der Rechnungsnummer <strong>${escapeHtml(invoiceData.invoiceNumber)}</strong> auf unser Konto.
     </p>
     
     <p style="margin: 25px 0;">
@@ -1285,7 +1285,7 @@ export const sendReminderEmail = async (customerEmails, reminderPDF, invoiceData
   <div class="footer">
     <p style="margin: 5px 0;">Bei Fragen stehen wir Ihnen gerne zur Verfügung.</p>
     <p style="margin: 5px 0;">Mit freundlichen Grüßen</p>
-    <p style="margin: 5px 0;"><strong>${senderInfo.name}</strong></p>
+    <p style="margin: 5px 0;"><strong>${escapeHtml(senderInfo.name)}</strong></p>
   </div>
 </body>
 </html>
