@@ -8,14 +8,13 @@ import { useCompany } from '../context/CompanyContext';
 import { featureUpgradeReason, usePlan } from '../context/PlanContext';
 import { useLoading } from '../context/AppContext';
 import { formatCurrency } from '../utils/formatters';
-import { blobToBase64 } from '../utils/blobUtils';
 import { EmailSendModal } from './EmailSendModal';
-import { generateInvoicePDF } from '../utils/pdfGenerator';
-import { apiService, isPlanError } from '../services/api';
+import { isPlanError } from '../services/api';
+import { sendInvoiceRouted, separateMailNote } from '../utils/invoiceSend';
 import { releaseForOutput } from '../utils/releaseForOutput';
 import { notArchivedNote } from '../utils/archiveOutput';
 import { isOpenInvoice, isOverdueStatus } from '../utils/invoiceStatus';
-import { Invoice } from '../types';
+import { CustomerEmail, Invoice } from '../types';
 
 interface DashboardProps {
   onNavigate: (page: string, filter?: string, searchTerm?: string) => void;
@@ -32,7 +31,7 @@ export function Dashboard({ onNavigate }: DashboardProps) {
   const [emailModal, setEmailModal] = useState<{
     isOpen: boolean;
     invoice: Invoice | null;
-    customer: { email: string; additionalEmails?: { id: string; email: string; label?: string; isActive: boolean }[] } | null;
+    customer: { email: string; additionalEmails?: CustomerEmail[]; embedAttachments?: boolean } | null;
   }>({
     isOpen: false,
     invoice: null,
@@ -74,7 +73,8 @@ export function Dashboard({ onNavigate }: DashboardProps) {
       invoice,
       customer: {
         email: customer.email,
-        additionalEmails: customer.additionalEmails
+        additionalEmails: customer.additionalEmails,
+        embedAttachments: customer.embedAttachments
       }
     });
   };
@@ -132,24 +132,19 @@ export function Dashboard({ onNavigate }: DashboardProps) {
       // damit der Kunde kein Dokument mit Wasserzeichen erhält.
       const invoiceToSend = emailModal.invoice;
       const sent = await releaseForOutput(invoiceToSend, status => updateInvoice(invoiceToSend.id, { status }), async released => {
-        const invoiceFormats = [];
-        for (const format of formats) {
-          const pdfBlob = await generateInvoicePDF(released, { format, company, customer });
-          // Convert blob to base64 - use safe method for large files
-          invoiceFormats.push({ format, content: await blobToBase64(pdfBlob) });
-        }
-
-        const result = await apiService.sendInvoiceEmailMultiFormat(
-          allEmails,
-          invoiceFormats,
-          released,
+        const routed = await sendInvoiceRouted({
+          invoice: released,
+          company,
+          customer,
+          formats,
+          recipients: allEmails,
           customText,
-          processedAttachments
-        );
-        if (!result.success) {
-          throw new Error(`Fehler beim E-Mail-Versand: ${result.message}`);
+          attachments: processedAttachments
+        });
+        if (!routed.result.success) {
+          throw new Error(`Fehler beim E-Mail-Versand: ${routed.result.message}`);
         }
-        return result;
+        return routed;
       });
       
       const formatLabels = formats.map(f => {
@@ -164,7 +159,7 @@ export function Dashboard({ onNavigate }: DashboardProps) {
         ? ` mit ${attachments.length} zusätzlichen Anhang${attachments.length > 1 ? 'en' : ''}`
         : '';
       
-      alert(`Rechnung erfolgreich per E-Mail versendet! (${formatLabels.join(', ')})${attachmentInfo}${notArchivedNote(sent.archived === false ? 1 : 0)}`);
+      alert(`Rechnung erfolgreich per E-Mail versendet! (${formatLabels.join(', ')})${attachmentInfo}${sent.embedded ? ' – Anhänge eingebettet' : ''}${separateMailNote(sent.separateMail)}${notArchivedNote(sent.result.archived === false ? 1 : 0)}`);
       
       // Close email dialog
       setEmailModal({ isOpen: false, invoice: null, customer: null });

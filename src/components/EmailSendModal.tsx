@@ -1,9 +1,10 @@
 import { Modal } from './Modal';
 import React, { useState } from 'react';
 import { X, Mail, FileText, Send, Plus, Trash2, Upload, CheckCircle } from 'lucide-react';
-import { Invoice, Quote } from '../types';
+import { CustomerEmail, Invoice, Quote } from '../types';
 import { AttachmentFile, formatFileSize, getFileIcon, validateFile } from '../utils/fileUtils';
 import { generateUUID } from '../utils/uuid';
+import { EMAIL_PURPOSE_LABELS, resolveRecipients, standardEmails } from '../utils/mailRouting';
 
 interface EmailSendModalProps {
   isOpen: boolean;
@@ -11,7 +12,7 @@ interface EmailSendModalProps {
   onSend: (formats: ('zugferd' | 'xrechnung')[], customText?: string, attachments?: AttachmentFile[], selectedDocumentAttachmentIds?: string[], selectedEmails?: string[], manualEmails?: string[]) => void;
   document: Invoice | Quote; // Can be either invoice or quote
   documentType?: 'invoice' | 'quote'; // Type of document
-  customer: { email: string; additionalEmails?: { id: string; email: string; label?: string; isActive: boolean }[] };
+  customer: { email: string; additionalEmails?: CustomerEmail[]; embedAttachments?: boolean };
   isLoading: boolean;
   isBulkMode?: boolean;
   bulkCount?: number;
@@ -44,17 +45,11 @@ export function EmailSendModal({
   // Initialize selected emails when modal opens
   React.useEffect(() => {
     if (isOpen && customer) {
-      const allEmails = [];
-      // Only add customer email if it exists and is not empty
-      if (customer.email && customer.email.trim()) {
-        allEmails.push(customer.email);
-      }
-      if (customer.additionalEmails) {
-        allEmails.push(...customer.additionalEmails.filter(e => e.isActive).map(e => e.email));
-      }
-      setSelectedEmails(allEmails); // Start with all available emails selected
+      // Rechnungen: Zweckadressen bzw. Standard-Adressen, Angebote: Standard-Adressen
+      setSelectedEmails(isQuote ? standardEmails(customer) : resolveRecipients(customer, 'invoice'));
+      if (customer.embedAttachments) setSelectedFormats(['zugferd']);
     }
-  }, [isOpen, customer]);
+  }, [isOpen, customer, isQuote]);
 
   if (!isOpen) return null;
 
@@ -139,8 +134,10 @@ export function EmailSendModal({
     }
   ];
 
-  const isFormatDisabled = () => {
-    return false; // Keine Beschränkungen mehr
+  const embedOnly = !!customer?.embedAttachments;
+
+  const isFormatDisabled = (format: 'zugferd' | 'xrechnung') => {
+    return embedOnly && format === 'xrechnung';
   };
 
   return (
@@ -269,8 +266,15 @@ export function EmailSendModal({
                         <p className="text-sm font-medium text-gray-900 truncate">
                           {additionalEmail.email}
                         </p>
-                        {additionalEmail.label && (
-                          <p className="text-xs text-gray-500">{additionalEmail.label}</p>
+                        {(additionalEmail.label || (additionalEmail.purpose && additionalEmail.purpose !== 'general')) && (
+                          <p className="text-xs text-gray-500">
+                            {additionalEmail.label}
+                            {additionalEmail.purpose && additionalEmail.purpose !== 'general' && (
+                              <span className="ml-1 px-1.5 py-0.5 bg-purple-100 text-purple-700 rounded">
+                                {EMAIL_PURPOSE_LABELS[additionalEmail.purpose]}
+                              </span>
+                            )}
+                          </p>
                         )}
                       </div>
                     </div>
@@ -359,8 +363,8 @@ export function EmailSendModal({
             <div className="space-y-3">
               {formatOptions.map((option) => {
                 const IconComponent = option.icon;
-                const isSelected = selectedFormats.includes(option.value);
-                const isDisabled = isFormatDisabled();
+                const isSelected = selectedFormats.includes(option.value) && !isFormatDisabled(option.value);
+                const isDisabled = isFormatDisabled(option.value);
                 
                 return (
                   <label
@@ -399,6 +403,14 @@ export function EmailSendModal({
               })}
             </div>
             
+            {embedOnly && (
+              <div className="mt-3 p-3 bg-blue-50 border border-blue-200 rounded-lg">
+                <p className="text-xs text-blue-800">
+                  Für diesen Kunden wird nur ZUGFeRD versendet; Anhänge werden in die E-Rechnung eingebettet.
+                </p>
+              </div>
+            )}
+
             {selectedFormats.length > 1 && (
               <div className="mt-3 p-3 bg-green-50 border border-green-200 rounded-lg">
                 <p className="text-xs text-green-800">

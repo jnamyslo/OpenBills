@@ -9,7 +9,7 @@ import { useJobs } from '../context/JobContext';
 import { useQuotes } from '../context/QuoteContext';
 import { useCompany } from '../context/CompanyContext';
 import { featureUpgradeReason, usePlan } from '../context/PlanContext';
-import { Customer, Invoice } from '../types';
+import { Customer, CustomerEmail, Invoice } from '../types';
 import { InvoiceEditor } from './InvoiceEditor';
 import { ConfirmationModal } from './ConfirmationModal';
 import { EmailSendModal } from './EmailSendModal';
@@ -23,10 +23,12 @@ import { createInvoiceAttachmentPreviewDocuments } from '../utils/previewDocumen
 import { generateInvoicePDF, downloadBlob } from '../utils/pdfGenerator';
 import { apiService, isPlanError } from '../services/api';
 import { formatCurrency } from '../utils/formatters';
-import { blobToBase64, base64ToBlob } from '../utils/blobUtils';
+import { base64ToBlob } from '../utils/blobUtils';
 import { releaseForOutput } from '../utils/releaseForOutput';
 import { archiveOutput, notArchivedNote } from '../utils/archiveOutput';
 import { clearCreateRoute } from '../utils/quickActions';
+import { resolveRecipients } from '../utils/mailRouting';
+import { sendInvoiceRouted, separateMailNote } from '../utils/invoiceSend';
 
 interface InvoiceManagementProps {
   initialFilter?: string;
@@ -68,7 +70,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
   const [emailModal, setEmailModal] = useState<{
     isOpen: boolean;
     invoice: Invoice | null;
-    customer: { email: string; additionalEmails?: { id: string; email: string; label?: string; isActive: boolean }[] } | null;
+    customer: { email: string; additionalEmails?: CustomerEmail[]; embedAttachments?: boolean } | null;
     isBulkMode?: boolean;
     bulkInvoices?: Invoice[];
   }>({
@@ -495,7 +497,8 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
       invoice,
       customer: {
         email: customer.email,
-        additionalEmails: customer.additionalEmails
+        additionalEmails: customer.additionalEmails,
+        embedAttachments: customer.embedAttachments
       }
     });
   };
@@ -511,11 +514,20 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
         let successCount = 0;
         let errorCount = 0;
         let notArchived = 0;
+        let embeddedCount = 0;
+        let separateFailed = 0;
         
         for (const invoice of emailModal.bulkInvoices) {
           try {
             const customer = customers.find(c => c.id === invoice.customerId);
-            if (!customer?.email) {
+            // Empfänger: Zweckadressen bzw. Standard-Adressen des Kunden plus im Modal ausgewählte /
+            // manuell erfasste Adressen. MUSS ein Array sein — die API und
+            // /api/email/send-invoice-multi lehnen einen String mit HTTP 400 ab.
+            const extraEmails = [...(selectedEmails || []), ...(manualEmails || [])];
+            const recipients = customer
+              ? Array.from(new Set([...resolveRecipients(customer, 'invoice'), ...extraEmails].filter(Boolean)))
+              : [];
+            if (!customer || recipients.length === 0) {
               logger.warn(`No email for customer of invoice ${invoice.invoiceNumber}`);
               errorCount++;
               continue;
@@ -550,40 +562,26 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
               }
             }
 
-            // Empfänger: eigene Adressen des Kunden plus im Modal ausgewählte /
-            // manuell erfasste Adressen. MUSS ein Array sein — die API und
-            // /api/email/send-invoice-multi lehnen einen String mit HTTP 400 ab.
-            const customerEmails = [
-              customer.email,
-              ...(customer.additionalEmails?.filter(e => e.isActive).map(e => e.email) || [])
-            ];
-            const extraEmails = [...(selectedEmails || []), ...(manualEmails || [])];
-            const recipients = Array.from(
-              new Set([...customerEmails, ...extraEmails].filter(Boolean))
-            ) as string[];
-
             // Entwürfe werden vor dem Versand freigegeben (zählt gegen das Plan-Kontingent),
             // damit der Kunde kein Dokument mit Wasserzeichen erhält.
             const sent = await releaseForOutput(invoice, status => updateInvoice(invoice.id, { status }), async released => {
-              const invoiceFormats = [];
-              for (const format of formats) {
-                const pdfBlob = await generateInvoicePDF(released, { format, company, customer });
-                invoiceFormats.push({ format, content: await blobToBase64(pdfBlob) });
-              }
-
-              const result = await apiService.sendInvoiceEmailMultiFormat(
+              const routed = await sendInvoiceRouted({
+                invoice: released,
+                company,
+                customer,
+                formats,
                 recipients,
-                invoiceFormats,
-                released,
                 customText,
-                processedAttachments
-              );
-              if (!result.success) {
-                throw new Error(`Email send failed: ${result.message}`);
+                attachments: processedAttachments
+              });
+              if (!routed.result.success) {
+                throw new Error(`Email send failed: ${routed.result.message}`);
               }
-              return result;
+              return routed;
             });
-            if (sent.archived === false) notArchived++;
+            if (sent.result.archived === false) notArchived++;
+            if (sent.embedded) embeddedCount++;
+            if (sent.separateMail === 'failed') separateFailed++;
             
             successCount++;
           } catch (error) {
@@ -604,7 +602,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
           ? ` mit ${attachments.length} zusätzlichen Anhang${attachments.length > 1 ? 'en' : ''}`
           : '';
         
-        alert(`${successCount} Rechnung(en) erfolgreich versendet! (${formatLabels.join(', ')})${attachmentInfo}${errorCount > 0 ? ` - ${errorCount} Fehler` : ''}${demoMailNote()}${notArchivedNote(notArchived)}`);
+        alert(`${successCount} Rechnung(en) erfolgreich versendet! (${formatLabels.join(', ')})${attachmentInfo}${embeddedCount > 0 ? ' – Anhänge eingebettet' : ''}${errorCount > 0 ? ` - ${errorCount} Fehler` : ''}${separateMailNote(separateFailed > 0 ? 'failed' : 'none')}${demoMailNote()}${notArchivedNote(notArchived)}`);
         
         // Clear selection and close modal
         setSelectedInvoiceIds([]);
@@ -670,24 +668,19 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
       // damit der Kunde kein Dokument mit Wasserzeichen erhält.
       const invoiceToSend = emailModal.invoice;
       const sent = await releaseForOutput(invoiceToSend, status => updateInvoice(invoiceToSend.id, { status }), async released => {
-        const invoiceFormats = [];
-        for (const format of formats) {
-          const pdfBlob = await generateInvoicePDF(released, { format, company, customer });
-          // Convert blob to base64 - use safe method for large files
-          invoiceFormats.push({ format, content: await blobToBase64(pdfBlob) });
-        }
-
-        const result = await apiService.sendInvoiceEmailMultiFormat(
-          allEmails,
-          invoiceFormats,
-          released,
+        const routed = await sendInvoiceRouted({
+          invoice: released,
+          company,
+          customer,
+          formats,
+          recipients: allEmails,
           customText,
-          processedAttachments
-        );
-        if (!result.success) {
-          throw new Error(`Fehler beim E-Mail-Versand: ${result.message}`);
+          attachments: processedAttachments
+        });
+        if (!routed.result.success) {
+          throw new Error(`Fehler beim E-Mail-Versand: ${routed.result.message}`);
         }
-        return result;
+        return routed;
       });
       
       const formatLabels = formats.map(f => {
@@ -702,7 +695,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
         ? ` mit ${attachments.length} zusätzlichen Anhang${attachments.length > 1 ? 'en' : ''}`
         : '';
       
-      alert(`Rechnung erfolgreich per E-Mail versendet! (${formatLabels.join(', ')})${attachmentInfo}${demoMailNote()}${notArchivedNote(sent.archived === false ? 1 : 0)}`);
+      alert(`Rechnung erfolgreich per E-Mail versendet! (${formatLabels.join(', ')})${attachmentInfo}${sent.embedded ? ' – Anhänge eingebettet' : ''}${separateMailNote(sent.separateMail)}${demoMailNote()}${notArchivedNote(sent.result.archived === false ? 1 : 0)}`);
       
       // Close email dialog
       setEmailModal({ isOpen: false, invoice: null, customer: null, isBulkMode: false, bulkInvoices: [] });
