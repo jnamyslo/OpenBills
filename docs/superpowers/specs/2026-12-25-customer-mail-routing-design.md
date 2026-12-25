@@ -28,3 +28,12 @@ Optionalität je Kategorie mit Fallback auf Standardadressen bestätigt; Fallbac
 
 ## Dem Builder überlassen
 Genaue UI-Gestaltung in der Kundenverwaltung, Größenlimit-Konstante (15 MB als Annahme), Validierung mit `scripts/pdfa-validate.sh`.
+
+## Änderung 2026-12-25 (nach erstem Test): „Einbetten“ = Seiten zusammenführen
+Der erste Wurf bettete Anhänge als unsichtbare PDF/A-3-Dateianhänge ein. Gemeint war ein zusammengefügtes PDF: Rechnung, danach die Seiten der Anhänge.
+
+- **Standardmodus `pages`:** PDF-Anhänge werden Seite für Seite hinter die Rechnung gehängt (Reihenfolge der Auswahl), JPG/PNG je eine A4-Seite, `factur-x.xml` bleibt eingebettet.
+- **Nicht zusammenführbar** (Word/Text/andere Typen, verschlüsselte oder defekte PDFs, nicht lesbare Bilder): Fallback wie bisher – die Rechnung geht ohne diese Anhänge raus, sie gehen separat an die Lieferschein-Adresse bzw. lose an die Rechnungsmail. Zusammenführbare Anhänge einer Mail werden trotzdem zusammengeführt. Schlägt das Zusammenführen als Ganzes fehl oder ist das Ergebnis > 15 MB: alle Anhänge in den Fallback.
+- **Modus `files` (bisherige Implementierung):** PDF/A-3-Dateianhänge. Umschaltbar in den Einstellungen (Bereich „eRechnung“) über das Firmenfeld `attachmentEmbedMode` (`pages` | `files`, Standard `pages`), global für alle Kunden mit Einbett-Option.
+- **Risiko PDF/A:** Fremd-PDFs sind oft nicht PDF/A-konform (nicht eingebettete Schriften, CMYK). Das Gesamt-PDF kann dann bei strengen Prüfern (veraPDF/Mustang) durchfallen; ZUGFeRD-Daten bleiben gültig. Wird am Beispiel gemessen und berichtet.
+- Das Kundenfeld `embedAttachments` bleibt; nur die Texte ändern sich („Anhänge in die E-Rechnung einfügen …“).
