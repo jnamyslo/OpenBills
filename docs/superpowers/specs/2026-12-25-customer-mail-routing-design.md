@@ -37,3 +37,13 @@ Der erste Wurf bettete Anhänge als unsichtbare PDF/A-3-Dateianhänge ein. Gemei
 - **Modus `files` (bisherige Implementierung):** PDF/A-3-Dateianhänge. Umschaltbar in den Einstellungen (Bereich „eRechnung“) über das Firmenfeld `attachmentEmbedMode` (`pages` | `files`, Standard `pages`), global für alle Kunden mit Einbett-Option.
 - **Risiko PDF/A:** Fremd-PDFs sind oft nicht PDF/A-konform (nicht eingebettete Schriften, CMYK). Das Gesamt-PDF kann dann bei strengen Prüfern (veraPDF/Mustang) durchfallen; ZUGFeRD-Daten bleiben gültig. Wird am Beispiel gemessen und berichtet.
 - Das Kundenfeld `embedAttachments` bleibt; nur die Texte ändern sich („Anhänge in die E-Rechnung einfügen …“).
+
+## Änderung 2 (2026-12-25): Zweckadressen steuern den Inhalt der Mail im Versanddialog
+Bisher war der Zweck nur Vorauswahl; jede angehakte Adresse bekam dieselbe Mail. Neu (Verwendung „Lieferschein“ heißt in der Oberfläche „Anhänge“, interner Wert `delivery_note`):
+
+- **Keine Anhänge-Adresse angehakt:** unverändert (alle angehakten Adressen bekommen Rechnung mit Anhängen; bei Kunden mit Einfüge-Option als Seiten in der PDF, Nicht-Zusammenführbares per bisherigem Fallback).
+- **Mindestens eine Anhänge-Adresse angehakt:**
+  - Adresse mit Verwendung **Anhänge** → eigene Mail nur mit den ausgewählten Anhängen der Rechnung (ohne Rechnung).
+  - Adresse mit Verwendung **Rechnung** → nur die ZUGFeRD-Rechnung ohne Anhänge (nicht eingefügt, nicht lose; bei Einfüge-Kunden nur Format ZUGFeRD).
+  - Haupt-/Allgemein-/manuelle/Mahn-Adresse → alles wie bisher (Rechnung mit Anhängen; Einfüge-Option greift; Nicht-Zusammenführbares hängt lose an dieser Mail, kein zusätzlicher Fallback-Versand, da die Anhänge-Adresse sie ohnehin erhält).
+- **Dialog:** Hakt man eine Anhänge-Adresse an, werden alle Anhänge der Rechnung angehakt (Abhaken der Adresse ändert die Auswahl nicht). Eine Zeile unter den Adressen erklärt, was an wen geht. Senden ist blockiert, wenn keine Adresse die Rechnung erhält (nur Anhänge-Adressen angehakt) oder eine Anhänge-Adresse angehakt ist, aber keine Anhänge ausgewählt sind.
