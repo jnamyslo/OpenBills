@@ -1083,7 +1083,8 @@ export function CustomerManagement({ autoCreate }: CustomerManagementProps = {})
                   </div>
                 )}
                 <p className="text-xs text-gray-500 mt-2">
-                  Ist für eine Verwendung keine Adresse hinterlegt, gelten die allgemeinen Adressen.
+                  Ist für eine Verwendung keine Adresse hinterlegt, gelten die allgemeinen Adressen.{' '}
+                  Lieferschein-Adressen werden nur genutzt, wenn Anhänge nicht in die E-Rechnung eingebettet werden können (Option „Anhänge in die E-Rechnung einbetten“ aktiv).
                 </p>
               </div>
 

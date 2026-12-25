@@ -515,7 +515,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
         let errorCount = 0;
         let notArchived = 0;
         let embeddedCount = 0;
-        let separateFailed = 0;
+        const mailNotes: string[] = [];
         
         for (const invoice of emailModal.bulkInvoices) {
           try {
@@ -581,7 +581,8 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
             });
             if (sent.result.archived === false) notArchived++;
             if (sent.embedded) embeddedCount++;
-            if (sent.separateMail === 'failed') separateFailed++;
+            const mailNote = separateMailNote(sent);
+            if (mailNote) mailNotes.push(`${invoice.invoiceNumber}${mailNote}`);
             
             successCount++;
           } catch (error) {
@@ -602,7 +603,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
           ? ` mit ${attachments.length} zusätzlichen Anhang${attachments.length > 1 ? 'en' : ''}`
           : '';
         
-        alert(`${successCount} Rechnung(en) erfolgreich versendet! (${formatLabels.join(', ')})${attachmentInfo}${embeddedCount > 0 ? ' – Anhänge eingebettet' : ''}${errorCount > 0 ? ` - ${errorCount} Fehler` : ''}${separateMailNote(separateFailed > 0 ? 'failed' : 'none')}${demoMailNote()}${notArchivedNote(notArchived)}`);
+        alert(`${successCount} Rechnung(en) erfolgreich versendet! (${formatLabels.join(', ')})${attachmentInfo}${embeddedCount > 0 ? ' – Anhänge eingebettet' : ''}${errorCount > 0 ? ` - ${errorCount} Fehler` : ''}${mailNotes.length > 0 ? `\n${mailNotes.join('\n')}` : ''}${demoMailNote()}${notArchivedNote(notArchived)}`);
         
         // Clear selection and close modal
         setSelectedInvoiceIds([]);
@@ -695,7 +696,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
         ? ` mit ${attachments.length} zusätzlichen Anhang${attachments.length > 1 ? 'en' : ''}`
         : '';
       
-      alert(`Rechnung erfolgreich per E-Mail versendet! (${formatLabels.join(', ')})${attachmentInfo}${sent.embedded ? ' – Anhänge eingebettet' : ''}${separateMailNote(sent.separateMail)}${demoMailNote()}${notArchivedNote(sent.result.archived === false ? 1 : 0)}`);
+      alert(`Rechnung erfolgreich per E-Mail versendet! (${formatLabels.join(', ')})${attachmentInfo}${sent.embedded ? ' – Anhänge eingebettet' : ''}${separateMailNote(sent)}${demoMailNote()}${notArchivedNote(sent.result.archived === false ? 1 : 0)}`);
       
       // Close email dialog
       setEmailModal({ isOpen: false, invoice: null, customer: null, isBulkMode: false, bulkInvoices: [] });
