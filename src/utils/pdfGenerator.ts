@@ -3,7 +3,6 @@
  * Refactored for better maintainability and organization
  */
 
-import jsPDF from 'jspdf';
 import logger from './logger';
 import { Invoice, Quote, Company, Customer, JobEntry } from '../types';
 import { formatCurrency } from './formatters';
@@ -11,11 +10,11 @@ import { formatCurrency } from './formatters';
 // Import modular components
 import { getColorConfiguration } from './pdf/colorUtils';
 import {
-  calculateJobTaxBreakdown,
   checkHasDiscounts,
   hasOnlyZeroTaxRate
 } from './pdf/taxCalculations';
 import { calculateInvoiceWithDiscounts } from './discountUtils';
+import { buildInvoiceItemsFromJobs } from './jobInvoiceItems';
 // loadImage is now used internally by addPDFHeader
 import {
   addPDFHeader,
@@ -28,6 +27,10 @@ import type { PDFContext, PageMargins } from './pdf/pdfComponents';
 import { generateXRechnungXML } from './pdf/xrechnungGenerator';
 import { embedZUGFeRDXMLIntoPDF } from './pdf/zugferdGenerator';
 import { addDraftWatermark, DraftExportError } from './pdf/draftWatermark';
+import { isCancellation, amountSign, toPositiveBase, cancellationNote } from './pdf/cancellation';
+import { applyPdfIdentity, documentDate, startOfToday } from './pdf/pdfIdentity';
+import { finalizePdfABlob } from './pdf/pdfA';
+import { createPdfDocument, PDF_FONT } from './pdf/pdfFonts';
 
 // Export types for external use
 export interface PDFOptions {
@@ -76,10 +79,18 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
     return generateXRechnungXML(invoice, options);
   }
 
-  const pdf = new jsPDF();
+  const pdf = await createPdfDocument();
+  applyPdfIdentity(pdf, `invoice:${invoice.id}`, documentDate(invoice.issueDate));
   const pageWidth = pdf.internal.pageSize.getWidth();
   const pageHeight = pdf.internal.pageSize.getHeight();
   const locale = options.company.locale || 'de-DE';
+
+  // Stornorechnung: Rechnen auf positiver Basis (discountUtils schneidet Negatives ab), Anzeige mit Vorzeichen
+  const cancellation = isCancellation(invoice);
+  const sign = amountSign(invoice);
+  const base = toPositiveBase(invoice);
+  const signed = (value: number) => (sign * value) || 0;
+  const notes = cancellation ? cancellationNote(invoice, locale) : invoice.notes;
   
   // Colors configuration
   const primaryColor = options.company.primaryColor || '#2563eb';
@@ -124,7 +135,14 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
     const daysDifference = Math.ceil((dueDate.getTime() - issueDate.getTime()) / (1000 * 3600 * 24));
     const dueDateDisplay = daysDifference <= 0 ? 'sofort' : new Date(invoice.dueDate).toLocaleDateString(locale);
 
-    const metadataBox = {
+    const metadataBox = cancellation ? {
+      title: 'STORNORECHNUNG',
+      fields: [
+        { label: 'Storno-Nr.:', value: invoice.invoiceNumber },
+        { label: 'Datum:', value: new Date(invoice.issueDate).toLocaleDateString(locale) },
+        { label: 'Zu Rechnung:', value: invoice.cancelsInvoice?.invoiceNumber ?? '' }
+      ]
+    } : {
       title: 'RECHNUNG',
       fields: [
         { label: 'Rechnungs-Nr.:', value: invoice.invoiceNumber },
@@ -141,7 +159,7 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
   resetFont(pdf, darkText);
 
   // === ITEMS TABLE ===
-  const showDiscounts = options.company.discountsEnabled !== false && checkHasDiscounts(invoice.items);
+  const showDiscounts = options.company.discountsEnabled !== false && checkHasDiscounts(base.items);
   
   // Draw table header
   const tableColumns = showDiscounts ? [
@@ -164,10 +182,10 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
   yPosition = drawTableHeader(pdf, yPosition, pageWidth, colors, tableColumns, darkText);
 
   // Table rows
-  pdf.setFont('helvetica', 'normal');
+  pdf.setFont(PDF_FONT, 'normal');
   pdf.setFontSize(9);
   
-  const sortedItems = [...invoice.items].sort((a, b) => (a.order || 0) - (b.order || 0));
+  const sortedItems = [...base.items].sort((a, b) => (a.order || 0) - (b.order || 0));
   
   for (let index = 0; index < sortedItems.length; index++) {
     const item = sortedItems[index];
@@ -185,7 +203,7 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
     if (await handlePageBreak(totalRowHeight + 5)) {
       // Re-add table header on new page
       yPosition = drawTableHeader(pdf, yPosition, pageWidth, colors, tableColumns, darkText);
-      pdf.setFont('helvetica', 'normal');
+      pdf.setFont(PDF_FONT, 'normal');
     }
     
     // Alternating row colors
@@ -198,7 +216,7 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
     pdf.setTextColor(darkText);
     pdf.text((index + 1).toString(), 25, yPosition);
     pdf.text(splitDesc[0], 40, yPosition);
-    pdf.text(item.quantity.toString(), 95, yPosition);
+    pdf.text(signed(item.quantity).toString(), 95, yPosition);
     
     const discountAmount = item.discountAmount || 0;
     if (showDiscounts) {
@@ -218,8 +236,9 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
       pdf.text(`${item.taxRate}%`, 150, yPosition);
     }
     
-    const itemTotal = (item.quantity * item.unitPrice) - discountAmount;
-    pdf.text(formatCurrency(itemTotal, locale), 170, yPosition);
+    // Cent-genau wie Summen und E-Rechnung (gerundeter Betrag − gerundeter Rabatt)
+    const itemTotal = calculateInvoiceWithDiscounts([item]).lines[0].net;
+    pdf.text(formatCurrency(signed(itemTotal), locale), 170, yPosition);
     
     yPosition += 4.5;
     
@@ -239,15 +258,15 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
 
   // === TOTALS SECTION ===
   const taxBreakdownData = calculateInvoiceWithDiscounts(
-    invoice.items,
-    { type: invoice.globalDiscountType, value: invoice.globalDiscountValue },
+    base.items,
+    { type: base.globalDiscountType, value: base.globalDiscountValue },
     options.company.isSmallBusiness
   ).taxBreakdown;
   const numberOfTaxRates = Object.keys(taxBreakdownData).filter(rate => Number(rate) > 0).length;
   const showTotalTaxLine = numberOfTaxRates > 1;
   
-  const itemDiscountAmount = invoice.items?.reduce((sum, item) => sum + (item.discountAmount || 0), 0) || 0;
-  const globalDiscountAmount = invoice.globalDiscountAmount || 0;
+  const itemDiscountAmount = base.items?.reduce((sum, item) => sum + (item.discountAmount || 0), 0) || 0;
+  const globalDiscountAmount = base.globalDiscountAmount || 0;
   const hasDiscountData = itemDiscountAmount > 0 || globalDiscountAmount > 0;
   
   let discountLines = 0;
@@ -256,7 +275,7 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
   if (hasDiscountData) discountLines++;
   
   const totalsBoxHeight = 18 + (discountLines * 7) + (numberOfTaxRates * 7) + (showTotalTaxLine ? 7 : 0);
-  const reverseChargeHeight = hasOnlyZeroTaxRate(invoice.items) ? 20 : 0;
+  const reverseChargeHeight = hasOnlyZeroTaxRate(base.items) ? 20 : 0;
   const totalTotalsSpace = totalsBoxHeight + reverseChargeHeight + 5;
   
   // Check if page break needed for totals
@@ -282,14 +301,14 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
   pdf.setTextColor(secondaryRgb.r, secondaryRgb.g, secondaryRgb.b);
   pdf.text('Zwischensumme:', totalsLabelX, yPosition);
   pdf.setTextColor(darkText);
-  pdf.text(formatCurrency(invoice.subtotal, locale), totalsStartX, yPosition);
+  pdf.text(formatCurrency(signed(base.subtotal), locale), totalsStartX, yPosition);
   yPosition += 7;
   
   // Item discounts
   if (itemDiscountAmount > 0) {
     pdf.setTextColor(220, 38, 38);
     pdf.text('Artikelrabatte:', totalsLabelX, yPosition);
-    pdf.text(`-${formatCurrency(itemDiscountAmount, locale)}`, totalsStartX, yPosition);
+    pdf.text(`${cancellation ? '+' : '-'}${formatCurrency(itemDiscountAmount, locale)}`, totalsStartX, yPosition);
     yPosition += 7;
   }
   
@@ -297,7 +316,7 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
   if (globalDiscountAmount > 0) {
     pdf.setTextColor(220, 38, 38);
     pdf.text('Gesamtrabatt:', totalsLabelX, yPosition);
-    pdf.text(`-${formatCurrency(globalDiscountAmount, locale)}`, totalsStartX, yPosition);
+    pdf.text(`${cancellation ? '+' : '-'}${formatCurrency(globalDiscountAmount, locale)}`, totalsStartX, yPosition);
     yPosition += 7;
   }
   
@@ -306,8 +325,8 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
     pdf.setTextColor(secondaryRgb.r, secondaryRgb.g, secondaryRgb.b);
     pdf.text('Nettobetrag:', totalsLabelX, yPosition);
     pdf.setTextColor(darkText);
-    const discountedSubtotal = invoice.subtotal - itemDiscountAmount - globalDiscountAmount;
-    pdf.text(formatCurrency(discountedSubtotal, locale), totalsStartX, yPosition);
+    const discountedSubtotal = base.subtotal - itemDiscountAmount - globalDiscountAmount;
+    pdf.text(formatCurrency(signed(discountedSubtotal), locale), totalsStartX, yPosition);
     yPosition += 7;
   }
   
@@ -321,7 +340,7 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
     pdf.setTextColor(secondaryRgb.r, secondaryRgb.g, secondaryRgb.b);
     pdf.text(`MwSt. (${rate}%):`, totalsLabelX, yPosition);
     pdf.setTextColor(darkText);
-    pdf.text(formatCurrency(breakdown.taxAmount, locale), totalsStartX, yPosition);
+    pdf.text(formatCurrency(signed(breakdown.taxAmount), locale), totalsStartX, yPosition);
     yPosition += 7;
   }
   
@@ -330,22 +349,22 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
     pdf.setTextColor(secondaryRgb.r, secondaryRgb.g, secondaryRgb.b);
     pdf.text('MwSt. gesamt:', totalsLabelX, yPosition);
     pdf.setTextColor(darkText);
-    pdf.text(formatCurrency(invoice.taxAmount, locale), totalsStartX, yPosition);
+    pdf.text(formatCurrency(signed(base.taxAmount), locale), totalsStartX, yPosition);
     yPosition += 7;
   }
   
   // Grand total
   pdf.setFontSize(11);
-  pdf.setFont('helvetica', 'bold');
+  pdf.setFont(PDF_FONT, 'bold');
   pdf.setTextColor(primaryRgb.r, primaryRgb.g, primaryRgb.b);
   pdf.text('Gesamtbetrag:', totalsLabelX, yPosition);
-  pdf.text(formatCurrency(invoice.total, locale), totalsStartX, yPosition);
+  pdf.text(formatCurrency(signed(base.total), locale), totalsStartX, yPosition);
   
   resetFont(pdf, darkText);
   yPosition = totalsNotesStartY + totalsBoxHeight;
 
   // === REVERSE CHARGE / SMALL BUSINESS CLAUSE ===
-  if (hasOnlyZeroTaxRate(invoice.items)) {
+  if (hasOnlyZeroTaxRate(base.items)) {
     if (await handlePageBreak(12, 20)) {
       // Clause moved to new page
     }
@@ -359,7 +378,7 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
     const centerX = (pageWidth - textWidth) / 2;
     
     pdf.setFontSize(10);
-    pdf.setFont('helvetica', 'bold');
+    pdf.setFont(PDF_FONT, 'bold');
     pdf.setTextColor(darkText);
     pdf.text(clauseText, centerX, yPosition);
     
@@ -371,9 +390,9 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
   let notesHeight = 0;
   let paymentInfoHeight = 0;
   
-  if (invoice.notes) {
+  if (notes) {
     const notesWidth = totalsLabelX - 35;
-    const splitNotes = pdf.splitTextToSize(invoice.notes, notesWidth);
+    const splitNotes = pdf.splitTextToSize(notes, notesWidth);
     notesHeight = 15 + (splitNotes.length * 4.5);
   }
   
@@ -384,7 +403,7 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
   const accountHolder = paymentInfo?.accountHolder || options.company.name;
   const bankName = paymentInfo?.bankName;
   
-  if (bankAccount) {
+  if (bankAccount && !cancellation) {
     paymentInfoHeight = 35;
     if (bankName) paymentInfoHeight += 5;
     if (paymentInfo?.paymentTerms) {
@@ -400,24 +419,24 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
   let notesY = totalsNotesStartY + 5;
   
   // Notes (left side)
-  if (invoice.notes) {
+  if (notes) {
     pdf.setFontSize(10);
     pdf.setTextColor(darkText);
-    pdf.setFont('helvetica', 'bold');
-    pdf.text('Anmerkungen:', 20, notesY);
+    pdf.setFont(PDF_FONT, 'bold');
+    pdf.text(cancellation ? 'Storno:' : 'Anmerkungen:', 20, notesY);
     notesY += 6;
     
-    pdf.setFont('helvetica', 'normal');
+    pdf.setFont(PDF_FONT, 'normal');
     pdf.setFontSize(9);
     pdf.setTextColor(grayText);
-    const splitNotes = pdf.splitTextToSize(invoice.notes, totalsLabelX - 35);
+    const splitNotes = pdf.splitTextToSize(notes, totalsLabelX - 35);
     pdf.text(splitNotes, 20, notesY);
     
     resetFont(pdf, darkText);
   }
   
-  // Payment information (left side, below notes or totals)
-  if (bankAccount) {
+  // Payment information (left side, below notes or totals); nicht bei Stornorechnungen
+  if (bankAccount && !cancellation) {
     yPosition = Math.max(notesStartY + 10, yPosition);
     
     // Check for immediate payment
@@ -427,21 +446,21 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
     const isImmediatePayment = daysDifference <= 0;
     
     pdf.setFontSize(10);
-    pdf.setFont('helvetica', 'bold');
+    pdf.setFont(PDF_FONT, 'bold');
     pdf.setTextColor(darkText);
     pdf.text('Zahlungsinformationen:', 20, yPosition);
     yPosition += 6;
     
     // Add immediate payment clause if applicable
     if (isImmediatePayment && options.company.immediatePaymentClause) {
-      pdf.setFont('helvetica', 'normal');
+      pdf.setFont(PDF_FONT, 'normal');
       pdf.setFontSize(9);
       pdf.setTextColor(primaryRgb.r, primaryRgb.g, primaryRgb.b);
       pdf.text(options.company.immediatePaymentClause, 20, yPosition);
       yPosition += 7;
     }
     
-    pdf.setFont('helvetica', 'normal');
+    pdf.setFont(PDF_FONT, 'normal');
     pdf.setFontSize(9);
     pdf.setTextColor(grayText);
     pdf.text('Bitte überweisen Sie den Betrag auf folgendes Konto:', 20, yPosition);
@@ -496,7 +515,7 @@ export async function generateInvoicePDF(invoice: Invoice, options: PDFOptions):
  * Generate Job PDF
  */
 export async function generateJobPDF(job: JobEntry, options: JobPDFOptions): Promise<Blob> {
-  const pdf = new jsPDF();
+  const pdf = await createPdfDocument();
   const pageWidth = pdf.internal.pageSize.getWidth();
   const pageHeight = pdf.internal.pageSize.getHeight();
   const locale = options.company.locale || 'de-DE';
@@ -553,12 +572,12 @@ export async function generateJobPDF(job: JobEntry, options: JobPDFOptions): Pro
   // === JOB DESCRIPTION ===
   if (job.description) {
     pdf.setFontSize(10);
-    pdf.setFont('helvetica', 'bold');
+    pdf.setFont(PDF_FONT, 'bold');
     pdf.setTextColor(darkText);
     pdf.text('Auftragsbeschreibung:', 20, yPosition);
     yPosition += 6;
     
-    pdf.setFont('helvetica', 'normal');
+    pdf.setFont(PDF_FONT, 'normal');
     pdf.setFontSize(9);
     pdf.setTextColor(grayText);
     const splitDesc = pdf.splitTextToSize(job.description, pageWidth - 40);
@@ -566,11 +585,11 @@ export async function generateJobPDF(job: JobEntry, options: JobPDFOptions): Pro
     const descHeight = splitDesc.length * 4.5;
     if (await handlePageBreak(descHeight)) {
       pdf.setFontSize(10);
-      pdf.setFont('helvetica', 'bold');
+      pdf.setFont(PDF_FONT, 'bold');
       pdf.setTextColor(darkText);
       pdf.text('Auftragsbeschreibung:', 20, yPosition);
       yPosition += 6;
-      pdf.setFont('helvetica', 'normal');
+      pdf.setFont(PDF_FONT, 'normal');
       pdf.setFontSize(9);
       pdf.setTextColor(grayText);
     }
@@ -584,12 +603,39 @@ export async function generateJobPDF(job: JobEntry, options: JobPDFOptions): Pro
   await handlePageBreak(60);
   
   pdf.setFontSize(10);
-  pdf.setFont('helvetica', 'bold');
+  pdf.setFont(PDF_FONT, 'bold');
   pdf.setTextColor(darkText);
   pdf.text('Positionen:', 20, yPosition);
   yPosition += 8;
 
-  const tableColumns = [
+  // Positionen, Rabatte und Summen wie auf der Auftragsrechnung (gleiche Positionen, Cent-Rundung)
+  const isSmallBusiness = options.company.isSmallBusiness;
+  const jobItems = buildInvoiceItemsFromJobs([job], isSmallBusiness);
+  const calc = calculateInvoiceWithDiscounts(
+    jobItems,
+    { type: job.globalDiscountType, value: job.globalDiscountValue },
+    isSmallBusiness
+  );
+  const showDiscounts = options.company.discountsEnabled !== false && checkHasDiscounts(jobItems);
+
+  // Anzeige je Position, in derselben Reihenfolge wie buildInvoiceItemsFromJobs
+  const timeRows = job.timeEntries && job.timeEntries.length > 0
+    ? job.timeEntries.map(entry => ({ description: entry.description || 'Arbeitsleistung', quantity: `${entry.hoursWorked} Std.` }))
+    : job.hoursWorked > 0
+      ? [{ description: 'Arbeitsleistung', quantity: `${job.hoursWorked} Std.` }]
+      : [];
+  const materialRows = (job.materials || []).map(material => ({ description: material.description, quantity: material.quantity.toString() }));
+  const rows = [...timeRows, ...materialRows];
+
+  const tableColumns = showDiscounts ? [
+    { label: 'Pos.', x: 25 },
+    { label: 'Beschreibung', x: 40 },
+    { label: 'Menge/Std.', x: 95 },
+    { label: 'Einzelpreis', x: 115 },
+    { label: 'Rabatt', x: 135 },
+    { label: 'MwSt.', x: 155 },
+    { label: 'Gesamt', x: 170 }
+  ] : [
     { label: 'Pos.', x: 25 },
     { label: 'Beschreibung', x: 40 },
     { label: 'Menge/Std.', x: 95 },
@@ -600,96 +646,51 @@ export async function generateJobPDF(job: JobEntry, options: JobPDFOptions): Pro
 
   yPosition = drawTableHeader(pdf, yPosition, pageWidth, colors, tableColumns, darkText);
 
-  let positionIndex = 1;
-
-  // Time entries
-  const timeEntries = job.timeEntries && job.timeEntries.length > 0 
-    ? job.timeEntries 
-    : [{ description: 'Arbeitsleistung', hoursWorked: job.hoursWorked, hourlyRate: job.hourlyRate, taxRate: 19 }];
-
-  for (const entry of timeEntries) {
-    const desc = entry.description || 'Arbeitsleistung';
-    const splitDesc = pdf.splitTextToSize(desc, 52);
+  for (const [index, row] of rows.entries()) {
+    const item = jobItems[index];
+    const line = calc.lines[index];
+    const splitDesc = pdf.splitTextToSize(row.description, 52);
     const rowHeight = splitDesc.length * 4.5 + 5.5;
-    
+
     if (await handlePageBreak(rowHeight + 5)) {
       yPosition = drawTableHeader(pdf, yPosition, pageWidth, colors, tableColumns, darkText);
     }
-    
-    if (positionIndex % 2 === 0) {
+
+    if ((index + 1) % 2 === 0) {
       pdf.setFillColor(248, 250, 252);
       pdf.rect(20, yPosition - 3, pageWidth - 40, rowHeight, 'F');
     }
-    
+
     yPosition += 1.5;
-    pdf.setFont('helvetica', 'normal');
+    pdf.setFont(PDF_FONT, 'normal');
     pdf.setFontSize(9);
     pdf.setTextColor(darkText);
-    
-    pdf.text(positionIndex.toString(), 25, yPosition);
+
+    pdf.text((index + 1).toString(), 25, yPosition);
     pdf.text(splitDesc[0], 40, yPosition);
-    pdf.text(`${entry.hoursWorked} Std.`, 95, yPosition);
-    pdf.text(formatCurrency(entry.hourlyRate, locale), 125, yPosition);
-    
-    const taxRate = options.company.isSmallBusiness ? 0 : (entry.taxRate != null ? entry.taxRate : 19);
-    pdf.text(`${taxRate}%`, 155, yPosition);
-    
-    const entryTotal = entry.hoursWorked * entry.hourlyRate;
-    pdf.text(formatCurrency(entryTotal, locale), 170, yPosition);
-    
+    pdf.text(row.quantity, 95, yPosition);
+
+    if (showDiscounts) {
+      pdf.text(formatCurrency(item.unitPrice, locale), 115, yPosition);
+      if (line.discount > 0) {
+        pdf.text(item.discountType === 'percentage' ? `${item.discountValue}%` : formatCurrency(item.discountValue || 0, locale), 135, yPosition);
+      } else {
+        pdf.text('-', 135, yPosition);
+      }
+    } else {
+      pdf.text(formatCurrency(item.unitPrice, locale), 125, yPosition);
+    }
+    pdf.text(`${item.taxRate}%`, 155, yPosition);
+    pdf.text(formatCurrency(line.net, locale), 170, yPosition);
+
     yPosition += 4.5;
-    
+
     for (let i = 1; i < splitDesc.length; i++) {
       pdf.text(splitDesc[i], 40, yPosition);
       yPosition += 4.5;
     }
-    
-    yPosition += 4.0;
-    
-    positionIndex++;
-  }
 
-  // Materials
-  if (job.materials && job.materials.length > 0) {
-    for (const material of job.materials) {
-      const splitDesc = pdf.splitTextToSize(material.description, 52);
-      const rowHeight = splitDesc.length * 4.5 + 5.5;
-      
-      if (await handlePageBreak(rowHeight + 5)) {
-        yPosition = drawTableHeader(pdf, yPosition, pageWidth, colors, tableColumns, darkText);
-      }
-      
-      if (positionIndex % 2 === 0) {
-        pdf.setFillColor(248, 250, 252);
-        pdf.rect(20, yPosition - 3, pageWidth - 40, rowHeight, 'F');
-      }
-      
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(9);
-      pdf.setTextColor(darkText);
-      
-      pdf.text(positionIndex.toString(), 25, yPosition);
-      pdf.text(splitDesc[0], 40, yPosition);
-      pdf.text(material.quantity.toString(), 95, yPosition);
-      pdf.text(formatCurrency(material.unitPrice, locale), 125, yPosition);
-      
-      const taxRate = options.company.isSmallBusiness ? 0 : (material.taxRate != null ? material.taxRate : 19);
-      pdf.text(`${taxRate}%`, 155, yPosition);
-      
-      const materialTotal = material.quantity * material.unitPrice;
-      pdf.text(formatCurrency(materialTotal, locale), 170, yPosition);
-      
-      yPosition += 4.5;
-      
-      for (let i = 1; i < splitDesc.length; i++) {
-        pdf.text(splitDesc[i], 40, yPosition);
-        yPosition += 4.5;
-      }
-      
-      yPosition += 4.0;
-      
-      positionIndex++;
-    }
+    yPosition += 4.0;
   }
 
   // Table bottom border
@@ -698,61 +699,64 @@ export async function generateJobPDF(job: JobEntry, options: JobPDFOptions): Pro
   yPosition += 6;
 
   // === TOTALS ===
-  const taxBreakdown = calculateJobTaxBreakdown(job, options.company.isSmallBusiness);
-  const subtotal = Object.values(taxBreakdown).reduce((sum, breakdown) => sum + breakdown.taxableAmount, 0);
-  const totalTaxAmount = Object.values(taxBreakdown).reduce((sum, breakdown) => sum + breakdown.taxAmount, 0);
-  const total = subtotal + totalTaxAmount;
-  
+  const taxBreakdown = calc.taxBreakdown;
+  const totalTaxAmount = calc.taxAmount;
+  const hasDiscountData = calc.itemDiscountAmount > 0 || calc.globalDiscountAmount > 0;
+
   await handlePageBreak(60);
-  
+
   yPosition += 6;
   const totalsBoxWidth = 80;
   const totalsStartX = pageWidth - margins.right;
   const totalsLabelX = totalsStartX - totalsBoxWidth + 5;
   const totalsValueX = totalsStartX - 5;
-  
+
   const taxRates = Object.keys(taxBreakdown).filter(rate => Number(rate) > 0).sort((a, b) => Number(a) - Number(b));
   const showTotalTaxLine = taxRates.length > 1;
-  
+
   let totalsLines = 2 + taxRates.length;
   if (showTotalTaxLine) totalsLines += 1;
-  
+  if (hasDiscountData) totalsLines += 1;
+  if (calc.itemDiscountAmount > 0) totalsLines += 1;
+  if (calc.globalDiscountAmount > 0) totalsLines += 1;
+
   const totalsBoxHeight = Math.max(30, 6 + (totalsLines * 6) + 6);
-  
+
   pdf.setFillColor(248, 250, 252);
   pdf.rect(totalsLabelX - 5, yPosition - 3, totalsBoxWidth, totalsBoxHeight, 'F');
-  
+
   pdf.setFontSize(9);
   yPosition += 4;
-  
-  pdf.setTextColor(secondaryRgb.r, secondaryRgb.g, secondaryRgb.b);
-  pdf.text('Nettobetrag:', totalsLabelX, yPosition);
-  pdf.setTextColor(darkText);
-  pdf.text(formatCurrency(subtotal, locale), totalsValueX, yPosition, { align: 'right' });
-  yPosition += 6;
-  
+
+  const totalsRow = (label: string, value: string, color?: [number, number, number]) => {
+    if (color) pdf.setTextColor(...color);
+    else pdf.setTextColor(secondaryRgb.r, secondaryRgb.g, secondaryRgb.b);
+    pdf.text(label, totalsLabelX, yPosition);
+    if (!color) pdf.setTextColor(darkText);
+    pdf.text(value, totalsValueX, yPosition, { align: 'right' });
+    yPosition += 6;
+  };
+
+  if (hasDiscountData) {
+    totalsRow('Zwischensumme:', formatCurrency(calc.subtotal, locale));
+    if (calc.itemDiscountAmount > 0) totalsRow('Artikelrabatte:', `-${formatCurrency(calc.itemDiscountAmount, locale)}`, [220, 38, 38]);
+    if (calc.globalDiscountAmount > 0) totalsRow('Gesamtrabatt:', `-${formatCurrency(calc.globalDiscountAmount, locale)}`, [220, 38, 38]);
+  }
+  totalsRow('Nettobetrag:', formatCurrency(calc.discountedSubtotal, locale));
+
   for (const rate of taxRates) {
-    const breakdown = taxBreakdown[Number(rate)];
-    pdf.setTextColor(secondaryRgb.r, secondaryRgb.g, secondaryRgb.b);
-    pdf.text(`MwSt. (${rate}%):`, totalsLabelX, yPosition);
-    pdf.setTextColor(darkText);
-    pdf.text(formatCurrency(breakdown.taxAmount, locale), totalsValueX, yPosition, { align: 'right' });
-    yPosition += 6;
+    totalsRow(`MwSt. (${rate}%):`, formatCurrency(taxBreakdown[Number(rate)].taxAmount, locale));
   }
-  
+
   if (showTotalTaxLine) {
-    pdf.setTextColor(secondaryRgb.r, secondaryRgb.g, secondaryRgb.b);
-    pdf.text('MwSt. gesamt:', totalsLabelX, yPosition);
-    pdf.setTextColor(darkText);
-    pdf.text(formatCurrency(totalTaxAmount, locale), totalsValueX, yPosition, { align: 'right' });
-    yPosition += 6;
+    totalsRow('MwSt. gesamt:', formatCurrency(totalTaxAmount, locale));
   }
-  
+
   pdf.setFontSize(10);
-  pdf.setFont('helvetica', 'bold');
+  pdf.setFont(PDF_FONT, 'bold');
   pdf.setTextColor(primaryRgb.r, primaryRgb.g, primaryRgb.b);
   pdf.text('Gesamtbetrag:', totalsLabelX, yPosition);
-  pdf.text(formatCurrency(total, locale), totalsValueX, yPosition, { align: 'right' });
+  pdf.text(formatCurrency(calc.total, locale), totalsValueX, yPosition, { align: 'right' });
   
   resetFont(pdf, darkText);
 
@@ -771,7 +775,7 @@ export async function generateJobPDF(job: JobEntry, options: JobPDFOptions): Pro
     const centerX = (pageWidth - textWidth) / 2;
     
     pdf.setFontSize(10);
-    pdf.setFont('helvetica', 'bold');
+    pdf.setFont(PDF_FONT, 'bold');
     pdf.setTextColor(darkText);
     pdf.text(clauseText, centerX, yPosition);
     
@@ -786,11 +790,11 @@ export async function generateJobPDF(job: JobEntry, options: JobPDFOptions): Pro
     
     pdf.setFontSize(10);
     pdf.setTextColor(darkText);
-    pdf.setFont('helvetica', 'bold');
+    pdf.setFont(PDF_FONT, 'bold');
     pdf.text('Anmerkungen:', margins.left, yPosition);
     yPosition += 6;
     
-    pdf.setFont('helvetica', 'normal');
+    pdf.setFont(PDF_FONT, 'normal');
     pdf.setFontSize(9);
     pdf.setTextColor(grayText);
     const splitNotes = pdf.splitTextToSize(job.notes, pageWidth - margins.left - margins.right);
@@ -799,10 +803,10 @@ export async function generateJobPDF(job: JobEntry, options: JobPDFOptions): Pro
     if (await handlePageBreak(notesHeight)) {
       pdf.setFontSize(10);
       pdf.setTextColor(darkText);
-      pdf.setFont('helvetica', 'bold');
+      pdf.setFont(PDF_FONT, 'bold');
       pdf.text('Anmerkungen:', margins.left, yPosition);
       yPosition += 6;
-      pdf.setFont('helvetica', 'normal');
+      pdf.setFont(PDF_FONT, 'normal');
       pdf.setFontSize(9);
       pdf.setTextColor(grayText);
     }
@@ -820,11 +824,11 @@ export async function generateJobPDF(job: JobEntry, options: JobPDFOptions): Pro
     
     pdf.setFontSize(10);
     pdf.setTextColor(darkText);
-    pdf.setFont('helvetica', 'bold');
+    pdf.setFont(PDF_FONT, 'bold');
     pdf.text('Kundenunterschrift:', margins.left, yPosition);
     yPosition += 6;
     
-    pdf.setFont('helvetica', 'normal');
+    pdf.setFont(PDF_FONT, 'normal');
     pdf.setFontSize(9);
     pdf.setTextColor(grayText);
     pdf.text(`Kunde: ${job.signature.customerName}`, margins.left, yPosition);
@@ -884,7 +888,8 @@ export async function generateJobPDF(job: JobEntry, options: JobPDFOptions): Pro
  * Generate Quote PDF
  */
 export async function generateQuotePDF(quote: Quote & { description?: string }, options: QuotePDFOptions): Promise<Blob> {
-  const pdf = new jsPDF();
+  const pdf = await createPdfDocument();
+  applyPdfIdentity(pdf, `quote:${quote.id}`, documentDate(quote.issueDate));
   
   const pageWidth = pdf.internal.pageSize.getWidth();
   const pageHeight = pdf.internal.pageSize.getHeight();
@@ -943,12 +948,12 @@ export async function generateQuotePDF(quote: Quote & { description?: string }, 
   // === QUOTE DESCRIPTION ===
   if (quote.description) {
     pdf.setFontSize(10);
-    pdf.setFont('helvetica', 'bold');
+    pdf.setFont(PDF_FONT, 'bold');
     pdf.setTextColor(darkText);
     pdf.text('Angebotsbeschreibung:', 20, yPosition);
     yPosition += 6;
     
-    pdf.setFont('helvetica', 'normal');
+    pdf.setFont(PDF_FONT, 'normal');
     pdf.setFontSize(9);
     pdf.setTextColor(grayText);
     const splitDesc = pdf.splitTextToSize(quote.description, pageWidth - 40);
@@ -979,7 +984,7 @@ export async function generateQuotePDF(quote: Quote & { description?: string }, 
 
   yPosition = drawTableHeader(pdf, yPosition, pageWidth, colors, tableColumns, darkText);
 
-  pdf.setFont('helvetica', 'normal');
+  pdf.setFont(PDF_FONT, 'normal');
   pdf.setFontSize(9);
   
   const sortedItems = [...quote.items].sort((a, b) => (a.order || 0) - (b.order || 0));
@@ -993,7 +998,7 @@ export async function generateQuotePDF(quote: Quote & { description?: string }, 
     
     if (await handlePageBreak(totalRowHeight + 5)) {
       yPosition = drawTableHeader(pdf, yPosition, pageWidth, colors, tableColumns, darkText);
-      pdf.setFont('helvetica', 'normal');
+      pdf.setFont(PDF_FONT, 'normal');
     }
     
     if (index % 2 === 1) {
@@ -1025,7 +1030,8 @@ export async function generateQuotePDF(quote: Quote & { description?: string }, 
       pdf.text(`${item.taxRate}%`, 150, yPosition);
     }
     
-    const itemTotal = (item.quantity * item.unitPrice) - discountAmount;
+    // Cent-genau wie Summen und E-Rechnung (gerundeter Betrag − gerundeter Rabatt)
+    const itemTotal = calculateInvoiceWithDiscounts([item]).lines[0].net;
     pdf.text(formatCurrency(itemTotal, locale), 170, yPosition);
     
     yPosition += 4.5;
@@ -1132,7 +1138,7 @@ export async function generateQuotePDF(quote: Quote & { description?: string }, 
   }
   
   pdf.setFontSize(11);
-  pdf.setFont('helvetica', 'bold');
+  pdf.setFont(PDF_FONT, 'bold');
   pdf.setTextColor(primaryRgb.r, primaryRgb.g, primaryRgb.b);
   pdf.text('Gesamtbetrag:', totalsLabelX, yPosition);
   pdf.text(formatCurrency(quote.total, locale), totalsStartX, yPosition);
@@ -1153,7 +1159,7 @@ export async function generateQuotePDF(quote: Quote & { description?: string }, 
     const centerX = (pageWidth - textWidth) / 2;
     
     pdf.setFontSize(10);
-    pdf.setFont('helvetica', 'bold');
+    pdf.setFont(PDF_FONT, 'bold');
     pdf.setTextColor(darkText);
     pdf.text(clauseText, centerX, yPosition);
     
@@ -1166,12 +1172,12 @@ export async function generateQuotePDF(quote: Quote & { description?: string }, 
     yPosition = Math.max(yPosition, totalsNotesStartY + totalsBoxHeight + 10);
     
     pdf.setFontSize(10);
-    pdf.setFont('helvetica', 'bold');
+    pdf.setFont(PDF_FONT, 'bold');
     pdf.setTextColor(darkText);
     pdf.text('Anmerkungen:', 20, yPosition);
     yPosition += 6;
     
-    pdf.setFont('helvetica', 'normal');
+    pdf.setFont(PDF_FONT, 'normal');
     pdf.setFontSize(9);
     pdf.setTextColor(grayText);
     const splitNotes = pdf.splitTextToSize(quote.notes, totalsLabelX - 35);
@@ -1220,9 +1226,13 @@ export async function generateQuotePDF(quote: Quote & { description?: string }, 
   
   if (quote.status === 'draft') {
     addDraftWatermark(pdf);
+    return pdf.output('blob');
   }
 
-  return pdf.output('blob');
+  return finalizePdfABlob(pdf.output('arraybuffer'), {
+    title: `Angebot ${quote.quoteNumber}`,
+    date: documentDate(quote.issueDate),
+  });
 }
 
 /**
@@ -1235,7 +1245,8 @@ export async function generateReminderPDF(
   _fee: number,
   options: PDFOptions
 ): Promise<Blob> {
-  const pdf = new jsPDF();
+  const pdf = await createPdfDocument();
+  applyPdfIdentity(pdf, `reminder:${invoice.id}:${stage}`, startOfToday());
   const pageWidth = pdf.internal.pageSize.getWidth();
   const pageHeight = pdf.internal.pageSize.getHeight();
   const locale = options.company.locale || 'de-DE';
@@ -1289,19 +1300,19 @@ export async function generateReminderPDF(
   yPos += 7;
   
   pdf.setFontSize(10);
-  pdf.setFont('helvetica', 'bold');
+  pdf.setFont(PDF_FONT, 'bold');
   pdf.setTextColor(60, 60, 60);
   pdf.text('Bezug: Rechnung', 25, yPos);
   
   yPos += 6;
   
   pdf.setFontSize(11);
-  pdf.setFont('helvetica', 'bold');
+  pdf.setFont(PDF_FONT, 'bold');
   pdf.setTextColor(0, 0, 0);
   pdf.text(`${invoice.invoiceNumber}`, 25, yPos);
   
   pdf.setFontSize(9);
-  pdf.setFont('helvetica', 'normal');
+  pdf.setFont(PDF_FONT, 'normal');
   pdf.setTextColor(80, 80, 80);
   const invoiceDateText = `vom ${new Date(invoice.issueDate).toLocaleDateString(locale)}`;
   const dueDateText = `fällig am ${new Date(invoice.dueDate).toLocaleDateString(locale)}`;
@@ -1313,7 +1324,7 @@ export async function generateReminderPDF(
 
   // Reminder text
   pdf.setFontSize(10);
-  pdf.setFont('helvetica', 'normal');
+  pdf.setFont(PDF_FONT, 'normal');
   pdf.setTextColor(0, 0, 0);
   
   const reminderLines = pdf.splitTextToSize(reminderText, pageWidth - 40);
@@ -1347,7 +1358,7 @@ export async function generateReminderPDF(
   const colAmountX = pageWidth - 50;
   
   pdf.setFontSize(11);
-  pdf.setFont('helvetica', 'normal');
+  pdf.setFont(PDF_FONT, 'normal');
   pdf.setTextColor(60, 60, 60);
   pdf.text('Rechnungsbetrag:', colLabelX, yPos);
   const originalAmount = formatCurrency(invoice.total, locale);
@@ -1373,7 +1384,7 @@ export async function generateReminderPDF(
   yPos += 8;
   
   pdf.setFontSize(13);
-  pdf.setFont('helvetica', 'bold');
+  pdf.setFont(PDF_FONT, 'bold');
   pdf.setTextColor(primaryRgb.r, primaryRgb.g, primaryRgb.b);
   pdf.text('Zu zahlender Gesamtbetrag:', colLabelX, yPos);
   const totalAmount = formatCurrency(invoice.total + cumulativeFee, locale);
@@ -1391,14 +1402,14 @@ export async function generateReminderPDF(
   const bic = paymentInfo.bic || options.company.bic;
   
   pdf.setFontSize(10);
-  pdf.setFont('helvetica', 'bold');
+  pdf.setFont(PDF_FONT, 'bold');
   pdf.setTextColor(60, 60, 60);
   pdf.text('Zahlungsinformationen:', 20, yPos);
   
   yPos += 6;
   
   pdf.setFontSize(9);
-  pdf.setFont('helvetica', 'normal');
+  pdf.setFont(PDF_FONT, 'normal');
   pdf.setTextColor(0, 0, 0);
   
   if (bankAccount) {
@@ -1409,7 +1420,7 @@ export async function generateReminderPDF(
     pdf.text(`BIC: ${bic}`, 20, yPos);
     yPos += 5;
   }
-  pdf.setFont('helvetica', 'bold');
+  pdf.setFont(PDF_FONT, 'bold');
   pdf.text(`Verwendungszweck: ${invoice.invoiceNumber}`, 20, yPos);
 
   // Footer (same style as invoice PDF)
@@ -1444,5 +1455,8 @@ export async function generateReminderPDF(
   
   addFooter();
   
-  return pdf.output('blob');
+  return finalizePdfABlob(pdf.output('arraybuffer'), {
+    title: `Mahnung Stufe ${stage} zu Rechnung ${invoice.invoiceNumber}`,
+    date: startOfToday(),
+  });
 }

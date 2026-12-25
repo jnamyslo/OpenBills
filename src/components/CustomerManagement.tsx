@@ -1,19 +1,27 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import logger from '../utils/logger';
-import { Plus, Edit, Trash2, Search, Mail, Phone, MapPin, X, Clock, Package } from 'lucide-react';
+import { Plus, Edit, Trash2, Search, Mail, Phone, MapPin, Clock, Package, Archive, ArchiveRestore } from 'lucide-react';
 import { useCustomers } from '../context/CustomerContext';
 import { usePlan } from '../context/PlanContext';
 import { PlanLockedNotice } from './PlanLockedNotice';
+import { Modal } from './Modal';
 import { Customer, CustomerEmail, HourlyRate, MaterialTemplate } from '../types';
 import { apiService } from '../services/api';
 import { findDuplicateCustomer, showDuplicateCustomerAlert, formatCustomerNumber } from '../utils/customerUtils';
+import { clearCreateRoute } from '../utils/quickActions';
 
-export function CustomerManagement() {
-  const { customers, addCustomer, updateCustomer, deleteCustomer, refreshCustomers } = useCustomers();
+interface CustomerManagementProps {
+  /** Über Dashboard-Schnellaktion (#customers/new): Formular für neuen Kunden direkt öffnen. */
+  autoCreate?: boolean;
+}
+
+export function CustomerManagement({ autoCreate }: CustomerManagementProps = {}) {
+  const { customers, addCustomer, updateCustomer, deleteCustomer, setCustomerArchived, refreshCustomers } = useCustomers();
   const { hasFeature } = usePlan();
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
   const [additionalEmails, setAdditionalEmails] = useState<CustomerEmail[]>([]);
   const [newEmailData, setNewEmailData] = useState({ email: '', label: '' });
   const [isAddingEmail, setIsAddingEmail] = useState(false);
@@ -56,6 +64,7 @@ export function CustomerManagement() {
   });
 
   const filteredCustomers = customers.filter(customer => {
+    if (customer.archivedAt && !showArchived) return false;
     const customerName = customer.name || '';
     const customerEmail = customer.email || '';
     const searchTermLower = searchTerm.toLowerCase();
@@ -135,6 +144,14 @@ export function CustomerManagement() {
     });
     setIsModalOpen(true);
   };
+
+  // Dashboard-Schnellaktion: direkt neu anlegen
+  useEffect(() => {
+    if (!autoCreate) return;
+    handleOpenModal();
+    clearCreateRoute('customers');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoCreate]);
 
   const handleCloseModal = () => {
     setIsModalOpen(false);
@@ -222,16 +239,96 @@ export function CustomerManagement() {
     }
   };
 
+  const setArchived = async (id: string, archived: boolean) => {
+    try {
+      await setCustomerArchived(id, archived);
+    } catch (error) {
+      logger.error('Error archiving customer:', error);
+      alert(archived
+        ? 'Fehler beim Archivieren des Kunden. Bitte versuchen Sie es erneut.'
+        : 'Fehler beim Wiederherstellen des Kunden. Bitte versuchen Sie es erneut.');
+    }
+  };
+
+  const handleArchive = (id: string) => {
+    if (window.confirm('Kunden archivieren? Für archivierte Kunden lassen sich keine neuen Rechnungen, Angebote oder Aufträge anlegen und die Stammdaten nicht ändern. Bestehende Belege bleiben erhalten. Sie können den Kunden jederzeit wiederherstellen.')) {
+      void setArchived(id, true);
+    }
+  };
+
   const handleDelete = async (id: string) => {
     if (window.confirm('Möchten Sie diesen Kunden wirklich löschen?')) {
       try {
         await deleteCustomer(id);
       } catch (error) {
         logger.error('Error deleting customer:', error);
+        const code = (error as { code?: string }).code;
+        if (code === 'CUSTOMER_HAS_INVOICES') {
+          // Aufbewahrungspflicht: statt Löschen archivieren (Sperrung nach Art. 17 Abs. 3 lit. b DSGVO)
+          if (window.confirm(`${error instanceof Error ? error.message : ''}\n\nStattdessen archivieren? Der Kunde wird dann in Auswahllisten ausgeblendet; seine Belege bleiben erhalten.`)) {
+            await setArchived(id, true);
+          }
+          return;
+        }
         alert('Fehler beim Löschen des Kunden. Bitte versuchen Sie es erneut.');
       }
     }
   };
+
+  // Archivierte Kunden: Stammdaten gesperrt (Backend 409), daher kein Bearbeiten
+  const openCustomer = (customer: Customer) => {
+    if (!customer.archivedAt) handleOpenModal(customer);
+  };
+
+  // compact = mobile Kartenansicht
+  const renderActions = (customer: Customer, compact = false) => {
+    const buttonClass = compact ? 'p-1' : '';
+    return (
+    <div className={`flex space-x-2 ${compact ? 'ml-2' : ''}`}>
+      {customer.archivedAt ? (
+        <button
+          onClick={() => setArchived(customer.id, false)}
+          className={`text-primary-custom hover:text-primary-custom/80 ${buttonClass}`}
+          title="Wiederherstellen"
+          aria-label="Wiederherstellen"
+        >
+          <ArchiveRestore className="h-4 w-4" />
+        </button>
+      ) : (
+        <>
+          <button
+            onClick={() => handleOpenModal(customer)}
+            className={`text-primary-custom hover:text-primary-custom/80 ${buttonClass}`}
+            title="Bearbeiten"
+            aria-label="Bearbeiten"
+          >
+            <Edit className="h-4 w-4" />
+          </button>
+          <button
+            onClick={() => handleArchive(customer.id)}
+            className={`text-gray-500 hover:text-gray-700 ${buttonClass}`}
+            title="Archivieren"
+            aria-label="Archivieren"
+          >
+            <Archive className="h-4 w-4" />
+          </button>
+        </>
+      )}
+      <button
+        onClick={() => handleDelete(customer.id)}
+        className={`text-red-600 hover:text-red-900 ${buttonClass}`}
+        title="Löschen"
+        aria-label="Löschen"
+      >
+        <Trash2 className="h-4 w-4" />
+      </button>
+    </div>
+    );
+  };
+
+  const archivedBadge = (
+    <span className="ml-2 text-xs px-2 py-0.5 bg-gray-100 text-gray-600 rounded">Archiviert</span>
+  );
 
   const handleAddEmail = async () => {
     if (!newEmailData.email.trim()) {
@@ -606,6 +703,15 @@ export function CustomerManagement() {
             className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
         </div>
+        <label className="mt-3 flex items-center gap-2 text-sm text-gray-700">
+          <input
+            type="checkbox"
+            checked={showArchived}
+            onChange={(e) => setShowArchived(e.target.checked)}
+            className="custom-checkbox"
+          />
+          <span>Archivierte anzeigen</span>
+        </label>
       </div>
 
       {/* Customer List */}
@@ -631,9 +737,9 @@ export function CustomerManagement() {
             </thead>
             <tbody className="bg-white divide-y divide-gray-200">
               {filteredCustomers.map((customer) => (
-                <tr key={customer.id} className="hover:bg-gray-50">
+                <tr key={customer.id} onClick={(e) => { if ((e.target as HTMLElement).closest('button, a, input, label, select, textarea')) return; openCustomer(customer); }} className={customer.archivedAt ? 'bg-gray-50 text-gray-500' : 'cursor-pointer hover:bg-gray-50'}>
                   <td className="px-6 py-4 whitespace-nowrap">
-                    <div className="text-sm font-medium text-gray-900">{customer.name}</div>
+                    <div className="text-sm font-medium text-gray-900">{customer.name}{customer.archivedAt && archivedBadge}</div>
                     <div className="text-sm text-gray-500">Kunden-Nr: {formatCustomerNumber(customer.customerNumber)}</div>
                     {customer.taxId && (
                       <div className="text-sm text-gray-500">USt-IdNr: {customer.taxId}</div>
@@ -661,20 +767,7 @@ export function CustomerManagement() {
                     </div>
                   </td>
                   <td className="px-6 py-4 whitespace-nowrap text-sm font-medium">
-                    <div className="flex space-x-2">
-                      <button
-                        onClick={() => handleOpenModal(customer)}
-                        className="text-primary-custom hover:text-primary-custom/80"
-                      >
-                        <Edit className="h-4 w-4" />
-                      </button>
-                      <button
-                        onClick={() => handleDelete(customer.id)}
-                        className="text-red-600 hover:text-red-900"
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    </div>
+                    {renderActions(customer)}
                   </td>
                 </tr>
               ))}
@@ -685,29 +778,16 @@ export function CustomerManagement() {
         {/* Mobile Card View */}
         <div className="lg:hidden">
           {filteredCustomers.map((customer) => (
-            <div key={customer.id} className="p-4 border-b border-gray-200 last:border-b-0">
+            <div key={customer.id} onClick={(e) => { if ((e.target as HTMLElement).closest('button, a, input, label, select, textarea')) return; openCustomer(customer); }} className={`p-4 border-b border-gray-200 last:border-b-0 ${customer.archivedAt ? 'bg-gray-50' : 'cursor-pointer'}`}>
               <div className="flex justify-between items-start mb-2">
                 <div className="flex-1">
-                  <h3 className="text-sm font-medium text-gray-900">{customer.name}</h3>
+                  <h3 className="text-sm font-medium text-gray-900">{customer.name}{customer.archivedAt && archivedBadge}</h3>
                   <p className="text-xs text-gray-500">Kunden-Nr: {customer.customerNumber}</p>
                   {customer.taxId && (
                     <p className="text-xs text-gray-500">USt-IdNr: {customer.taxId}</p>
                   )}
                 </div>
-                <div className="flex space-x-2 ml-2">
-                  <button
-                    onClick={() => handleOpenModal(customer)}
-                    className="text-primary-custom hover:text-primary-custom/80 p-1"
-                  >
-                    <Edit className="h-4 w-4" />
-                  </button>
-                  <button
-                    onClick={() => handleDelete(customer.id)}
-                    className="text-red-600 hover:text-red-900 p-1"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                </div>
+                {renderActions(customer, true)}
               </div>
               
               <div className="space-y-1">
@@ -742,12 +822,30 @@ export function CustomerManagement() {
 
       {/* Modal */}
       {isModalOpen && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-xl p-4 lg:p-6 w-full max-w-md max-h-[90vh] overflow-y-auto">
-            <h3 className="text-lg font-semibold text-gray-900 mb-4">
-              {editingCustomer ? 'Kunde bearbeiten' : 'Neuer Kunde'}
-            </h3>
-            <form onSubmit={handleSubmit} className="space-y-4">
+        <Modal
+          title={editingCustomer ? 'Kunde bearbeiten' : 'Neuer Kunde'}
+          onClose={handleCloseModal}
+          zClass="z-50"
+          footer={
+            <>
+              <button
+                type="button"
+                onClick={handleCloseModal}
+                className="bg-gray-300 text-gray-700 py-2 px-4 rounded-xl hover:bg-gray-400 transition-all duration-300"
+              >
+                Abbrechen
+              </button>
+              <button
+                type="submit"
+                form="customer-form"
+                className="btn-primary py-2 px-4 rounded-xl transition-all duration-300"
+              >
+                {editingCustomer ? 'Aktualisieren' : 'Erstellen'}
+              </button>
+            </>
+          }
+        >
+            <form id="customer-form" onSubmit={handleSubmit} className="space-y-4">
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">
                   Kundennummer
@@ -1107,89 +1205,50 @@ export function CustomerManagement() {
               ) : (
                 <PlanLockedNotice feature="customerPricing" compact />
               )}
-              <div className="flex flex-col sm:flex-row gap-4 pt-4">
-                <button
-                  type="submit"
-                  className="flex-1 btn-primary py-2 px-4 rounded-xl transition-all duration-300 hover:scale-105"
-                >
-                  {editingCustomer ? 'Aktualisieren' : 'Erstellen'}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleCloseModal}
-                  className="flex-1 bg-gray-300 text-gray-700 py-2 px-4 rounded-xl hover:bg-gray-400 transition-all duration-300"
-                >
-                  Abbrechen
-                </button>
-              </div>
             </form>
-          </div>
-        </div>
+        </Modal>
       )}
 
       {/* Hourly Rate Edit Modal */}
       {isHourlyRateModalOpen && editingHourlyRate && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto">
-            <div className="flex justify-between items-center mb-4">
-              <h3 className="text-lg font-semibold text-gray-900">
-                Stundensatz bearbeiten
-              </h3>
-              <button
-                onClick={handleCloseHourlyRateModal}
-                className="text-gray-400 hover:text-gray-600"
-              >
-                <X className="h-6 w-6" />
-              </button>
-            </div>
+        <Modal title="Stundensatz bearbeiten" onClose={handleCloseHourlyRateModal} size="lg" zClass="z-50">
             <HourlyRateEditForm
               rate={editingHourlyRate}
               onSave={(updatedData) => handleUpdateHourlyRate(editingHourlyRate.id, updatedData)}
               onCancel={handleCloseHourlyRateModal}
             />
-          </div>
-        </div>
+        </Modal>
       )}
 
       {/* Material Edit Modal */}
       {isMaterialModalOpen && editingMaterial && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto">
-            <div className="flex justify-between items-center mb-4">
-              <h3 className="text-lg font-semibold text-gray-900">
-                Material bearbeiten
-              </h3>
-              <button
-                onClick={handleCloseMaterialModal}
-                className="text-gray-400 hover:text-gray-600"
-              >
-                <X className="h-6 w-6" />
-              </button>
-            </div>
+        <Modal title="Material bearbeiten" onClose={handleCloseMaterialModal} size="lg" zClass="z-50">
             <MaterialEditForm
               material={editingMaterial}
               onSave={(updatedData) => handleUpdateMaterial(editingMaterial.id, updatedData)}
               onCancel={handleCloseMaterialModal}
             />
-          </div>
-        </div>
+        </Modal>
       )}
 
       {/* Create Hourly Rate Modal */}
       {isCreateHourlyRateModalOpen && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto">
-            <div className="flex justify-between items-center mb-4">
-              <h3 className="text-lg font-semibold text-gray-900">
-                Neuer Stundensatz
-              </h3>
-              <button
-                onClick={handleCloseCreateHourlyRateModal}
-                className="text-gray-400 hover:text-gray-600"
-              >
-                <X className="h-6 w-6" />
-              </button>
-            </div>
+        <Modal title="Neuer Stundensatz" onClose={handleCloseCreateHourlyRateModal} size="lg" zClass="z-50" footer={<>
+                <button
+                  type="button"
+                  onClick={handleCloseCreateHourlyRateModal}
+                  className="px-4 py-2 bg-gray-300 text-gray-700 rounded-lg hover:bg-gray-400 transition-colors text-sm"
+                >
+                  Abbrechen
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCreateHourlyRate}
+                  className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 transition-colors text-sm"
+                >
+                  Erstellen
+                </button>
+          </>}>
             <div className="w-full space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -1259,42 +1318,28 @@ export function CustomerManagement() {
                   </label>
                 </div>
               </div>
-              <div className="flex space-x-2">
-                <button
-                  type="button"
-                  onClick={handleCreateHourlyRate}
-                  className="px-3 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 transition-colors text-sm"
-                >
-                  Erstellen
-                </button>
-                <button
-                  type="button"
-                  onClick={handleCloseCreateHourlyRateModal}
-                  className="px-3 py-2 bg-gray-300 text-gray-700 rounded-lg hover:bg-gray-400 transition-colors text-sm"
-                >
-                  Abbrechen
-                </button>
-              </div>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
 
       {/* Create Material Modal */}
       {isCreateMaterialModalOpen && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto">
-            <div className="flex justify-between items-center mb-4">
-              <h3 className="text-lg font-semibold text-gray-900">
-                Neues Material
-              </h3>
-              <button
-                onClick={handleCloseCreateMaterialModal}
-                className="text-gray-400 hover:text-gray-600"
-              >
-                <X className="h-6 w-6" />
-              </button>
-            </div>
+        <Modal title="Neues Material" onClose={handleCloseCreateMaterialModal} size="lg" zClass="z-50" footer={<>
+                <button
+                  type="button"
+                  onClick={handleCloseCreateMaterialModal}
+                  className="px-4 py-2 bg-gray-300 text-gray-700 rounded-lg hover:bg-gray-400 transition-colors text-sm"
+                >
+                  Abbrechen
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCreateMaterial}
+                  className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 transition-colors text-sm"
+                >
+                  Erstellen
+                </button>
+          </>}>
             <div className="w-full space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -1376,25 +1421,8 @@ export function CustomerManagement() {
                   </label>
                 </div>
               </div>
-              <div className="flex space-x-2">
-                <button
-                  type="button"
-                  onClick={handleCreateMaterial}
-                  className="px-3 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 transition-colors text-sm"
-                >
-                  Erstellen
-                </button>
-                <button
-                  type="button"
-                  onClick={handleCloseCreateMaterialModal}
-                  className="px-3 py-2 bg-gray-300 text-gray-700 rounded-lg hover:bg-gray-400 transition-colors text-sm"
-                >
-                  Abbrechen
-                </button>
-              </div>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
     </div>
   );

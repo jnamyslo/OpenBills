@@ -1,9 +1,13 @@
 import { pool, query } from '../database.js';
 import { findQuoteById } from '../queries/quoteQueries.js';
 import { findInvoiceById } from '../queries/invoiceQueries.js';
+import { findJobById } from '../queries/jobQueries.js';
 import { generateInvoiceNumber } from './invoiceService.js';
 import { validateDiscountFields } from '../utils/validation.js';
 import { countReleaseIfNeeded } from './quotaService.js';
+import { calculateTotals } from '../utils/documentTotals.js';
+import { computeDocumentTotals } from './documentTotalsService.js';
+import { loadActiveCustomer, assertCustomerChangeAllowed, customerArchivedError } from '../utils/customerArchive.js';
 
 export async function createQuote(data) {
   const discountValidation = validateDiscountFields(data);
@@ -23,7 +27,6 @@ export async function createQuote(data) {
     status = 'draft',
     globalDiscountType = null,
     globalDiscountValue = null,
-    globalDiscountAmount = null,
   } = data;
 
   const maxAttempts = 5;
@@ -35,12 +38,12 @@ export async function createQuote(data) {
   try {
     await client.query('BEGIN');
 
-    // Get customer name
-    const customerResult = await client.query('SELECT name FROM customers WHERE id = $1', [customerId]);
-    if (customerResult.rows.length === 0) {
+    // Get customer name (archivierte Kunden: keine neuen Angebote)
+    const customer = await loadActiveCustomer(client, customerId);
+    if (!customer) {
       throw new Error('Customer not found');
     }
-    const customerName = customerResult.rows[0].name;
+    const customerName = customer.name;
 
     // Generate quote number - format: AN-YYYY-XXX
     // Regenerated on each attempt in case a concurrent request just took this number.
@@ -66,86 +69,9 @@ export async function createQuote(data) {
       }
     }
 
-    // Calculate totals with discount support
-    let subtotal = 0;
-    let totalItemDiscounts = 0;
-
-    // Group items by tax rate for proper tax calculation
-    const taxBreakdown = {};
-
-    const processedItems = items.map(item => {
-      const itemTotal = item.quantity * item.unitPrice;
-      const itemDiscount = item.discountAmount || 0;
-      const discountedItemTotal = itemTotal - itemDiscount;
-      const taxRate = item.taxRate || 0;
-
-      subtotal += itemTotal;
-      totalItemDiscounts += itemDiscount;
-
-      // Group by tax rate for later tax calculation
-      if (!taxBreakdown[taxRate]) {
-        taxBreakdown[taxRate] = { taxableAmount: 0, taxAmount: 0 };
-      }
-      taxBreakdown[taxRate].taxableAmount += discountedItemTotal;
-
-      return {
-        ...item,
-        total: discountedItemTotal // Store without tax for now
-      };
-    });
-
-    // Calculate subtotal after item discounts
-    const subtotalAfterItemDiscounts = subtotal - totalItemDiscounts;
-
-    // Apply global discount
-    let globalDiscountApplied = 0;
-
-    if (globalDiscountType && globalDiscountValue) {
-      if (globalDiscountType === 'percentage') {
-        globalDiscountApplied = (subtotalAfterItemDiscounts * globalDiscountValue) / 100;
-      } else if (globalDiscountType === 'fixed') {
-        globalDiscountApplied = Math.min(globalDiscountValue, subtotalAfterItemDiscounts);
-      }
-    }
-
-    // Use provided globalDiscountAmount if available, otherwise use calculated
-    const finalGlobalDiscountAmount = globalDiscountAmount !== null ? globalDiscountAmount : globalDiscountApplied;
-
-    // Calculate final subtotal after all discounts
-    const discountedSubtotal = subtotalAfterItemDiscounts - finalGlobalDiscountAmount;
-
-    // Recalculate taxes based on global discount
-    // The global discount is proportionally distributed across all tax rates
-    let taxAmount = 0;
-
-    if (finalGlobalDiscountAmount > 0 && subtotalAfterItemDiscounts > 0) {
-      // Proportional distribution of global discount
-      const discountRatio = finalGlobalDiscountAmount / subtotalAfterItemDiscounts;
-
-      Object.keys(taxBreakdown).forEach(taxRateStr => {
-        const taxRate = Number(taxRateStr);
-        const breakdown = taxBreakdown[taxRate];
-
-        // Reduce taxable amount proportionally
-        const reducedTaxableAmount = breakdown.taxableAmount * (1 - discountRatio);
-        const reducedTaxAmount = (reducedTaxableAmount * taxRate) / 100;
-
-        breakdown.taxableAmount = reducedTaxableAmount;
-        breakdown.taxAmount = reducedTaxAmount;
-        taxAmount += reducedTaxAmount;
-      });
-    } else {
-      // No global discount, calculate tax normally
-      Object.keys(taxBreakdown).forEach(taxRateStr => {
-        const taxRate = Number(taxRateStr);
-        const breakdown = taxBreakdown[taxRate];
-        const itemTaxAmount = (breakdown.taxableAmount * taxRate) / 100;
-        breakdown.taxAmount = itemTaxAmount;
-        taxAmount += itemTaxAmount;
-      });
-    }
-
-    const total = discountedSubtotal + taxAmount;
+    // Summen Cent-genau (gleiche Logik wie Rechnungen und Frontend)
+    const totals = await computeDocumentTotals(client, items, globalDiscountType, globalDiscountValue);
+    const { subtotal, taxAmount, total } = totals;
 
     // Insert quote - store the GROSS subtotal (before any discounts), matching
     // invoiceService and what the PDF/editor expect: the "Zwischensumme" line is
@@ -156,18 +82,19 @@ export async function createQuote(data) {
       INSERT INTO quotes (quote_number, customer_id, customer_name, issue_date, valid_until, subtotal, tax_amount, total, status, notes, global_discount_type, global_discount_value, global_discount_amount)
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
       RETURNING *
-    `, [quoteNumber, customerId, customerName, issueDate, validUntil, subtotal, taxAmount, total, status, notes, globalDiscountType, globalDiscountValue, finalGlobalDiscountAmount]);
+    `, [quoteNumber, customerId, customerName, issueDate, validUntil, subtotal, taxAmount, total, status, notes, globalDiscountType, globalDiscountValue, totals.globalDiscountAmount]);
 
     const quoteId = quoteResult.rows[0].id;
 
     // Insert quote items
-    for (let i = 0; i < processedItems.length; i++) {
-      const item = processedItems[i];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
       const itemOrder = item.order !== undefined ? item.order : (i + 1);
+      const line = totals.lines[i];
       await client.query(`
-        INSERT INTO quote_items (quote_id, description, quantity, unit_price, tax_rate, total, item_order, discount_type, discount_value, discount_amount)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-      `, [quoteId, item.description, item.quantity, item.unitPrice, item.taxRate, item.total, itemOrder, item.discountType || null, item.discountValue || null, item.discountAmount || null]);
+        INSERT INTO quote_items (quote_id, description, quantity, unit_price, tax_rate, total, item_order, discount_type, discount_value, discount_amount, kind, hourly_rate_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      `, [quoteId, item.description, item.quantity, item.unitPrice, item.taxRate, line.net, itemOrder, item.discountType || null, item.discountValue || null, line.discount || null, itemKind(item), item.hourlyRateId || null]);
     }
 
     // Insert attachments if provided
@@ -222,6 +149,17 @@ export async function updateQuote(id, data) {
     }
 
     const current = currentQuote.rows[0];
+    await assertCustomerChangeAllowed(client, current.customer_id, updateData.customerId);
+
+    // Summen nur neu berechnen, wenn Positionen mitkommen (sonst wie bisher übernehmen)
+    // null = Gesamtrabatt entfernt; nur ein fehlendes Feld übernimmt den gespeicherten Rabatt
+    const globalDiscountType = updateData.globalDiscountType !== undefined ? updateData.globalDiscountType : current.global_discount_type;
+    const globalDiscountValue = updateData.globalDiscountType !== undefined
+      ? (updateData.globalDiscountType ? updateData.globalDiscountValue : null)
+      : (updateData.globalDiscountValue ?? current.global_discount_value);
+    const totals = Array.isArray(updateData.items)
+      ? await computeDocumentTotals(client, updateData.items, globalDiscountType, globalDiscountValue)
+      : null;
 
     // Merge current values with updates (but preserve quote number)
     const mergedData = {
@@ -230,14 +168,14 @@ export async function updateQuote(id, data) {
       customerName: updateData.customerName ?? current.customer_name,
       issueDate: updateData.issueDate ?? current.issue_date,
       validUntil: updateData.validUntil ?? current.valid_until,
-      subtotal: updateData.subtotal ?? current.subtotal,
-      taxAmount: updateData.taxAmount ?? current.tax_amount,
-      total: updateData.total ?? current.total,
+      subtotal: totals ? totals.subtotal : (updateData.subtotal ?? current.subtotal),
+      taxAmount: totals ? totals.taxAmount : (updateData.taxAmount ?? current.tax_amount),
+      total: totals ? totals.total : (updateData.total ?? current.total),
       status: updateData.status ?? current.status,
       notes: updateData.notes ?? current.notes,
-      globalDiscountType: updateData.globalDiscountType ?? current.global_discount_type,
-      globalDiscountValue: updateData.globalDiscountValue ?? current.global_discount_value,
-      globalDiscountAmount: updateData.globalDiscountAmount ?? current.global_discount_amount,
+      globalDiscountType,
+      globalDiscountValue,
+      globalDiscountAmount: totals ? totals.globalDiscountAmount : (updateData.globalDiscountAmount ?? current.global_discount_amount),
       items: updateData.items
     };
 
@@ -267,7 +205,7 @@ export async function updateQuote(id, data) {
     ]);
 
     // Only update items if they are provided
-    if (updateData.items) {
+    if (totals) {
       // Delete existing items
       await client.query('DELETE FROM quote_items WHERE quote_id = $1', [id]);
 
@@ -276,9 +214,9 @@ export async function updateQuote(id, data) {
         const item = updateData.items[i];
         const itemOrder = item.order !== undefined ? item.order : (i + 1);
         await client.query(`
-          INSERT INTO quote_items (quote_id, description, quantity, unit_price, tax_rate, total, item_order, discount_type, discount_value, discount_amount)
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-        `, [id, item.description, item.quantity, item.unitPrice, item.taxRate, item.total, itemOrder, item.discountType || null, item.discountValue || null, item.discountAmount || null]);
+          INSERT INTO quote_items (quote_id, description, quantity, unit_price, tax_rate, total, item_order, discount_type, discount_value, discount_amount, kind, hourly_rate_id)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        `, [id, item.description, item.quantity, item.unitPrice, item.taxRate, totals.lines[i].net, itemOrder, item.discountType || null, item.discountValue || null, totals.lines[i].discount || null, itemKind(item), item.hourlyRateId || null]);
       }
     }
 
@@ -320,6 +258,16 @@ export async function deleteQuote(id) {
   return result.rows.length > 0;
 }
 
+async function isCustomerArchived(client, customerId) {
+  const { rows } = await client.query('SELECT archived_at FROM customers WHERE id = $1', [customerId]);
+  return Boolean(rows[0]?.archived_at);
+}
+
+function archivedResult() {
+  const err = customerArchivedError();
+  return { error: err.message, status: err.statusCode, code: err.code };
+}
+
 export async function convertQuoteToInvoice(id) {
   const client = await pool.connect();
 
@@ -345,7 +293,9 @@ export async function convertQuoteToInvoice(id) {
                    'order', item_order,
                    'discountType', discount_type,
                    'discountValue', discount_value,
-                   'discountAmount', discount_amount
+                   'discountAmount', discount_amount,
+                   'kind', kind,
+                   'hourlyRateId', hourly_rate_id
                  ) ORDER BY item_order
                ) as items
         FROM quote_items
@@ -378,6 +328,11 @@ export async function convertQuoteToInvoice(id) {
 
     const quote = quoteResult.rows[0];
 
+    if (await isCustomerArchived(client, quote.customer_id)) {
+      await client.query('ROLLBACK');
+      return archivedResult();
+    }
+
     // Check if quote is already converted
     if (quote.converted_to_invoice_id) {
       await client.query('ROLLBACK');
@@ -390,9 +345,35 @@ export async function convertQuoteToInvoice(id) {
       return { error: 'Only accepted quotes can be converted to invoices', status: 400 };
     }
 
+    // Existiert bereits ein Auftrag, wird über ihn abgerechnet (sonst doppelte Abrechnung).
+    const existingJob = await client.query('SELECT 1 FROM job_entries WHERE quote_id = $1 LIMIT 1', [id]);
+    if (existingJob.rows.length > 0) {
+      await client.query('ROLLBACK');
+      return { error: 'Für dieses Angebot existiert bereits ein Auftrag. Bitte über den Auftrag abrechnen.', status: 400 };
+    }
+
     // Generate invoice number after all validation has passed
     const issueDate = new Date().toISOString().split('T')[0];
     const invoiceNumber = await generateInvoiceNumber(issueDate);
+
+    // Summen mit den Einstellungen von heute neu rechnen: Wurde die Kleinunternehmerregelung seit dem
+    // Angebot umgestellt, wären die gespeicherten Angebotssummen sonst falsch (wie beim Weg über den Auftrag).
+    const companyResult = await client.query('SELECT is_small_business FROM company LIMIT 1');
+    const isSmallBusiness = Boolean(companyResult.rows[0]?.is_small_business);
+    const quoteItems = (quote.items || []).map((item) => ({
+      quantity: parseFloat(item.quantity),
+      unitPrice: parseFloat(item.unitPrice),
+      taxRate: parseFloat(item.taxRate),
+      discountType: item.discountType || undefined,
+      discountValue: item.discountValue != null ? parseFloat(item.discountValue) : undefined,
+      discountAmount: item.discountAmount != null ? parseFloat(item.discountAmount) : undefined,
+    }));
+    const hasGlobalDiscount = Boolean(quote.global_discount_type);
+    const totals = calculateTotals(
+      quoteItems,
+      hasGlobalDiscount ? { type: quote.global_discount_type, value: parseFloat(quote.global_discount_value) } : {},
+      isSmallBusiness
+    );
 
     // Create invoice
     const dueDate = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
@@ -407,21 +388,21 @@ export async function convertQuoteToInvoice(id) {
       quote.customer_name,
       issueDate,
       dueDate,
-      quote.subtotal,
-      quote.tax_amount,
-      quote.total,
+      totals.subtotal,
+      totals.taxAmount,
+      totals.total,
       'draft',
       quote.notes ? `Erstellt aus Angebot ${quote.quote_number}\n\n${quote.notes}` : `Erstellt aus Angebot ${quote.quote_number}`,
       quote.global_discount_type,
       quote.global_discount_value,
-      quote.global_discount_amount
+      hasGlobalDiscount ? totals.globalDiscountAmount : quote.global_discount_amount
     ]);
 
     const invoiceId = invoiceResult.rows[0].id;
 
     // Copy items
     const items = quote.items || [];
-    for (const item of items) {
+    for (const [i, item] of items.entries()) {
       await client.query(`
         INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, tax_rate, total, item_order, discount_type, discount_value, discount_amount)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -430,12 +411,12 @@ export async function convertQuoteToInvoice(id) {
         item.description,
         item.quantity,
         item.unitPrice,
-        item.taxRate,
-        item.total,
+        isSmallBusiness ? 0 : item.taxRate,
+        totals.lines[i].net,
         item.order,
         item.discountType || null,
         item.discountValue || null,
-        item.discountAmount || null
+        totals.lines[i].discount || null
       ]);
     }
 
@@ -458,6 +439,105 @@ export async function convertQuoteToInvoice(id) {
     await client.query('COMMIT');
 
     return { invoice: await findInvoiceById(invoiceId) };
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/** Art einer Angebotsposition; alles Unbekannte gilt als Material. */
+function itemKind(item) {
+  return item.kind === 'labor' ? 'labor' : 'material';
+}
+
+/** Nächste freie Auftragsnummer (AB-YYYY-XXX). */
+async function nextJobNumber(client) {
+  const year = new Date().getFullYear();
+  const { rows } = await client.query(
+    'SELECT job_number FROM job_entries WHERE job_number LIKE $1 ORDER BY created_at DESC LIMIT 1',
+    [`AB-${year}-%`]
+  );
+  const last = rows.length > 0 ? parseInt(rows[0].job_number.substring(`AB-${year}-`.length), 10) : 0;
+  return `AB-${year}-${String((Number.isNaN(last) ? 0 : last) + 1).padStart(3, '0')}`;
+}
+
+/** Erzeugt aus einem angenommenen Angebot einen Auftrag; Positionen werden als Material übernommen. */
+export async function convertQuoteToJob(id) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const quoteResult = await client.query('SELECT * FROM quotes WHERE id = $1 FOR UPDATE', [id]);
+    if (quoteResult.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return { error: 'Quote not found', status: 404 };
+    }
+    const quote = quoteResult.rows[0];
+
+    if (quote.status !== 'accepted') {
+      await client.query('ROLLBACK');
+      return { error: 'Nur angenommene Angebote können in einen Auftrag umgewandelt werden', status: 400 };
+    }
+    if (await isCustomerArchived(client, quote.customer_id)) {
+      await client.query('ROLLBACK');
+      return archivedResult();
+    }
+    if (quote.converted_to_invoice_id) {
+      await client.query('ROLLBACK');
+      return { error: 'Das Angebot wurde bereits abgerechnet', status: 400 };
+    }
+    const existing = await client.query('SELECT 1 FROM job_entries WHERE quote_id = $1 LIMIT 1', [id]);
+    if (existing.rows.length > 0) {
+      await client.query('ROLLBACK');
+      return { error: 'Für dieses Angebot existiert bereits ein Auftrag', status: 400 };
+    }
+
+    const itemsResult = await client.query('SELECT * FROM quote_items WHERE quote_id = $1 ORDER BY item_order', [id]);
+    const materials = itemsResult.rows.filter((row) => row.kind !== 'labor').map((row) => ({
+      id: row.id,
+      description: row.description,
+      quantity: parseFloat(row.quantity),
+      unitPrice: parseFloat(row.unit_price),
+      taxRate: parseFloat(row.tax_rate),
+      total: parseFloat(row.total),
+      discountType: row.discount_type || undefined,
+      discountValue: row.discount_value != null ? parseFloat(row.discount_value) : undefined,
+      discountAmount: row.discount_amount != null ? parseFloat(row.discount_amount) : undefined,
+    }));
+    // Arbeitszeit-Positionen: Menge = Stunden, Einzelpreis = Stundensatz (ohne Start-/Endzeit)
+    const laborRows = itemsResult.rows.filter((row) => row.kind === 'labor');
+
+    const jobNumber = await nextJobNumber(client);
+    const { rows } = await client.query(`
+      INSERT INTO job_entries (job_number, customer_id, title, description, date, materials, status, notes, quote_id, global_discount_type, global_discount_value)
+      VALUES ($1, $2, $3, $4, CURRENT_DATE, $5, 'draft', $6, $7, $8, $9)
+      RETURNING id
+    `, [jobNumber, quote.customer_id, `Auftrag zu ${quote.quote_number}`, '', JSON.stringify(materials), quote.notes || null, id,
+      quote.global_discount_type || null, quote.global_discount_type ? quote.global_discount_value : null]);
+
+    for (const row of laborRows) {
+      await client.query(`
+        INSERT INTO job_time_entries (job_id, description, hours_worked, hourly_rate, hourly_rate_id, tax_rate, total, discount_type, discount_value, discount_amount)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      `, [
+        rows[0].id,
+        (row.description || '').slice(0, 255),
+        row.quantity,
+        row.unit_price,
+        row.hourly_rate_id || null,
+        row.tax_rate,
+        row.total,
+        row.discount_type || null,
+        row.discount_value != null ? row.discount_value : null,
+        row.discount_amount != null ? row.discount_amount : null,
+      ]);
+    }
+
+    await client.query('COMMIT');
+
+    return { job: await findJobById(rows[0].id) };
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;

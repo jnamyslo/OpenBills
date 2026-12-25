@@ -3,6 +3,7 @@ import { query } from '../database.js';
 import { sendInvoiceEmail, sendInvoiceEmailMultiFormat, sendReminderEmail, testEmailConnection } from '../services/emailService.js';
 import logger from '../utils/logger.js';
 import { stampDraftWatermark } from '../utils/draftWatermark.js';
+import { archiveSentFiles } from '../services/archiveService.js';
 
 const router = express.Router();
 
@@ -13,6 +14,36 @@ async function loadInvoiceStatus(invoiceId) {
   if (!invoiceId) return null;
   const result = await query('SELECT status FROM invoices WHERE id = $1', [invoiceId]);
   return result.rows[0]?.status ?? null;
+}
+
+/** Status und Mailtitel aus der DB; Stornorechnungen: „Stornorechnung ST-… zu Rechnung RE-…“. */
+async function loadInvoiceMeta(invoiceId) {
+  if (!invoiceId) return null;
+  const result = await query(
+    `SELECT i.status, i.invoice_number, i.invoice_type, orig.invoice_number AS cancels_invoice_number
+     FROM invoices i LEFT JOIN invoices orig ON orig.id = i.cancels_invoice_id
+     WHERE i.id = $1`,
+    [invoiceId]
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  const mailTitle = row.invoice_type === 'cancellation'
+    ? `Stornorechnung ${row.invoice_number}${row.cancels_invoice_number ? ` zu Rechnung ${row.cancels_invoice_number}` : ''}`
+    : `Rechnung ${row.invoice_number}`;
+  return { status: row.status, mailTitle };
+}
+
+/** Archivdatei für eine versendete Rechnung; Dateinamen wie im Mailanhang (emailService). */
+function invoiceArchiveFile(invoiceData, format, content) {
+  const isXml = format === 'xrechnung';
+  return {
+    documentType: 'invoice',
+    documentId: invoiceData.id,
+    format: isXml ? 'xrechnung' : format === 'zugferd' ? 'zugferd' : 'pdf',
+    filename: isXml ? `XRechnung_${invoiceData.invoiceNumber}.xml` : `Rechnung_${invoiceData.invoiceNumber}.pdf`,
+    contentType: isXml ? 'application/xml' : 'application/pdf',
+    contentBase64: Buffer.isBuffer(content) ? content.toString('base64') : content,
+  };
 }
 
 // Test email configuration
@@ -45,10 +76,11 @@ router.post('/send-invoice-multi', async (req, res) => {
     const companyResult = await query('SELECT primary_color, secondary_color FROM company WHERE id = 1');
     const companySettings = companyResult.rows[0] || { primary_color: '#2563eb', secondary_color: '#64748b' };
 
-    const status = await loadInvoiceStatus(invoiceData.id);
-    if (!status) {
+    const meta = await loadInvoiceMeta(invoiceData.id);
+    if (!meta) {
       return res.status(404).json({ success: false, message: 'Rechnung nicht gefunden' });
     }
+    const { status, mailTitle } = meta;
     const isDraft = status === 'draft';
     if (isDraft && invoiceFormats.some(f => f.format === 'xrechnung')) {
       return res.status(400).json({ success: false, message: DRAFT_XRECHNUNG_MESSAGE });
@@ -74,7 +106,7 @@ router.post('/send-invoice-multi', async (req, res) => {
     const results = [];
     for (const email of customerEmails) {
       try {
-        const result = await sendInvoiceEmailMultiFormat(email, processedFormats, invoiceData, customText, processedAttachments, companySettings);
+        const result = await sendInvoiceEmailMultiFormat(email, processedFormats, { ...invoiceData, mailTitle }, customText, processedAttachments, companySettings);
         results.push({ email, success: true, messageId: result.messageId });
       } catch (error) {
         logger.error(`Error sending to ${email}:`, error);
@@ -85,8 +117,14 @@ router.post('/send-invoice-multi', async (req, res) => {
     const successCount = results.filter(r => r.success).length;
     const failureCount = results.filter(r => !r.success).length;
 
+    // undefined = nichts zu archivieren (Entwurf / nicht versendet)
+    const archived = successCount > 0 && !isDraft
+      ? await archiveSentFiles(processedFormats.map(({ format, content }) => invoiceArchiveFile(invoiceData, format, content)), req.user?.id)
+      : undefined;
+
     res.json({
       success: successCount > 0,
+      archived,
       message: `Rechnung versendet: ${successCount} erfolgreich, ${failureCount} fehlgeschlagen`,
       results,
       successCount,
@@ -119,10 +157,11 @@ router.post('/send-invoice', async (req, res) => {
     const companyResult = await query('SELECT primary_color, secondary_color FROM company WHERE id = 1');
     const companySettings = companyResult.rows[0] || { primary_color: '#2563eb', secondary_color: '#64748b' };
 
-    const status = await loadInvoiceStatus(invoiceData.id);
-    if (!status) {
+    const meta = await loadInvoiceMeta(invoiceData.id);
+    if (!meta) {
       return res.status(404).json({ success: false, message: 'Rechnung nicht gefunden' });
     }
+    const { status, mailTitle } = meta;
     const isDraft = status === 'draft';
     if (isDraft && format === 'xrechnung') {
       return res.status(400).json({ success: false, message: DRAFT_XRECHNUNG_MESSAGE });
@@ -142,10 +181,13 @@ router.post('/send-invoice', async (req, res) => {
       }));
     }
     
-    const result = await sendInvoiceEmail(customerEmail, pdfBuffer, invoiceData, format, customText, processedAttachments, companySettings);
+    const result = await sendInvoiceEmail(customerEmail, pdfBuffer, { ...invoiceData, mailTitle }, format, customText, processedAttachments, companySettings);
+
+    const archived = isDraft ? undefined : await archiveSentFiles([invoiceArchiveFile(invoiceData, format, invoicePDF)], req.user?.id);
     
     res.json({
       success: true,
+      archived,
       message: 'Rechnung erfolgreich per E-Mail versendet',
       messageId: result.messageId
     });
@@ -186,8 +228,22 @@ router.post('/send-reminder', async (req, res) => {
       companySettings,
       additionalAttachments || []
     );
-    
-    res.json(result);
+
+    const status = await loadInvoiceStatus(invoiceData.id);
+    let archived;
+    if (result.success && status && status !== 'draft') {
+      archived = await archiveSentFiles([{
+        documentType: 'reminder',
+        documentId: invoiceData.id,
+        reminderStage: Number(stage),
+        format: 'pdf',
+        filename: `Mahnung-${stage}_${invoiceData.invoiceNumber}.pdf`,
+        contentType: 'application/pdf',
+        contentBase64: reminderPDF,
+      }], req.user?.id);
+    }
+
+    res.json({ ...result, archived });
     
   } catch (error) {
     logger.error('Fehler beim Mahnungs-Versand:', error);

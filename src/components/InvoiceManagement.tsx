@@ -1,9 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { demoMailNote } from '../utils/demo';
 import logger from '../utils/logger';
 import { withInvoiceContent } from '../utils/attachmentContent';
-import { Plus, Edit, Trash2, Search, Download, FileText, Send, Check, Mail, Eye } from 'lucide-react';
+import { Plus, Edit, Trash2, Search, Download, FileText, Send, Check, Mail, Eye, Ban, Info } from 'lucide-react';
 import { useCustomers } from '../context/CustomerContext';
 import { useInvoices } from '../context/InvoiceContext';
+import { useJobs } from '../context/JobContext';
+import { useQuotes } from '../context/QuoteContext';
 import { useCompany } from '../context/CompanyContext';
 import { featureUpgradeReason, usePlan } from '../context/PlanContext';
 import { Customer, Invoice } from '../types';
@@ -11,6 +14,10 @@ import { InvoiceEditor } from './InvoiceEditor';
 import { ConfirmationModal } from './ConfirmationModal';
 import { EmailSendModal } from './EmailSendModal';
 import { DownloadModal } from './DownloadModal';
+import { CancelInvoiceModal, CancelMode } from './CancelInvoiceModal';
+import { InvoiceDetailsModal } from './InvoiceDetailsModal';
+import { isCancellable, isUnsentCancellation } from '../utils/invoiceStatus';
+import { draftCopyOfInvoice } from '../utils/invoiceCopy';
 import { DocumentPreview, PreviewDocument } from './DocumentPreview';
 import { createInvoiceAttachmentPreviewDocuments } from '../utils/previewDocuments';
 import { generateInvoicePDF, downloadBlob } from '../utils/pdfGenerator';
@@ -18,16 +25,24 @@ import { apiService, isPlanError } from '../services/api';
 import { formatCurrency } from '../utils/formatters';
 import { blobToBase64, base64ToBlob } from '../utils/blobUtils';
 import { releaseForOutput } from '../utils/releaseForOutput';
+import { archiveOutput, notArchivedNote } from '../utils/archiveOutput';
+import { clearCreateRoute } from '../utils/quickActions';
 
 interface InvoiceManagementProps {
   initialFilter?: string;
   initialSearchTerm?: string;
   onNavigate?: (page: string) => void;
+  /** Über Dashboard-Schnellaktion (#invoices/new): Editor für neue Rechnung direkt öffnen. */
+  autoCreate?: boolean;
+  /** Über #invoices/edit/<id> (z. B. nach Umwandlung eines Auftrags): Rechnung direkt öffnen. */
+  openInvoiceId?: string;
 }
 
-export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate }: InvoiceManagementProps = {}) {
-  const { customers, addCustomer } = useCustomers();
-  const { invoices, deleteInvoice, updateInvoice } = useInvoices();
+export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate, autoCreate, openInvoiceId }: InvoiceManagementProps = {}) {
+  const { customers } = useCustomers();
+  const { invoices, addInvoice, deleteInvoice, updateInvoice, refreshInvoices } = useInvoices();
+  const { refreshJobEntries } = useJobs();
+  const { refreshQuotes } = useQuotes();
   const { company } = useCompany();
   const { hasFeature, showUpgrade } = usePlan();
   const [isEditorOpen, setIsEditorOpen] = useState(false);
@@ -36,20 +51,15 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
   const [filterStatus, setFilterStatus] = useState(initialFilter || 'not-paid');
   const [isExporting, setIsExporting] = useState<string | null>(null);
   const [isSendingEmail, setIsSendingEmail] = useState<string | null>(null);
-  const [showCustomerForm, setShowCustomerForm] = useState(false);
   const [selectedInvoiceIds, setSelectedInvoiceIds] = useState<string[]>([]);
   const [isBulkOperation, setIsBulkOperation] = useState(false);
+  // Gesperrte (freigegebene) Rechnungen öffnen die Detailansicht statt des Editors
+  const [detailsInvoice, setDetailsInvoice] = useState<Invoice | null>(null);
+  const [cancelRequest, setCancelRequest] = useState<{ invoice: Invoice; mode: CancelMode } | null>(null);
+  const [isCancelling, setIsCancelling] = useState(false);
+  // Freigegebene Rechnungen ohne Archivfassung; Stornorechnungen darunter gelten als „noch nicht versendet“
+  const [unarchivedIds, setUnarchivedIds] = useState<ReadonlySet<string>>(new Set());
   
-  const [newCustomerData, setNewCustomerData] = useState({
-    name: '',
-    email: '',
-    address: '',
-    postalCode: '',
-    city: '',
-    country: 'Deutschland',
-    taxId: '',
-    phone: ''
-  });
   
   // Get locale from company settings, default to 'de-DE'
   const locale = company?.locale || 'de-DE';
@@ -100,13 +110,19 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
     message: string;
     onConfirm: () => void;
     isDestructive?: boolean;
-    isGoBDWarning?: boolean;
   }>({
     isOpen: false,
     title: '',
     message: '',
     onConfirm: () => {},
   });
+
+  // Neu laden, wenn sich Rechnungen ändern oder Versand-/Download-Dialog schließt (Ausgabe archiviert)
+  useEffect(() => {
+    apiService.getArchiveMissing()
+      .then(missing => setUnarchivedIds(new Set(missing.invoices)))
+      .catch(error => logger.warn('Fehlende Archivfassungen konnten nicht geladen werden', { error: String(error) }));
+  }, [invoices, emailModal.isOpen, downloadModal.isOpen]);
 
   // Update filter and search when initialFilter/initialSearchTerm props change
   useEffect(() => {
@@ -170,7 +186,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
     if (filterStatus === 'all') {
       matchesStatus = true;
     } else if (filterStatus === 'not-paid') {
-      matchesStatus = invoice.status !== 'paid';
+      matchesStatus = (invoice.status !== 'paid' && invoice.status !== 'cancelled') || isUnsentCancellation(invoice, unarchivedIds);
     } else {
       matchesStatus = invoice.status === filterStatus;
     }
@@ -179,61 +195,90 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
   });
 
   const handleOpenEditor = (invoice?: Invoice) => {
-    // Check if invoice is sent, reminded, or has any status other than draft and warn user
+    // Freigegebene Rechnungen sind gesperrt (Backend: 409 INVOICE_LOCKED) → Detailansicht
     if (invoice && invoice.status !== 'draft') {
-      setConfirmModal({
-        isOpen: true,
-        title: 'Rechnung bearbeiten',
-        message: 'Diese Rechnung wurde bereits versendet bzw. gemahnt. Änderungen an versendeten oder gemahnten Rechnungen sollten nur in Ausnahmefällen vorgenommen werden, da sie die GoBD-Konformität beeinträchtigen können. Möchten Sie trotzdem fortfahren?',
-        onConfirm: () => {
-          setEditingInvoice(invoice || null);
-          setIsEditorOpen(true);
-        },
-        isGoBDWarning: true
-      });
-    } else {
-      setEditingInvoice(invoice || null);
-      setIsEditorOpen(true);
+      setDetailsInvoice(invoice);
+      return;
     }
+    setEditingInvoice(invoice || null);
+    setIsEditorOpen(true);
   };
+
+  // Dashboard-Schnellaktion: direkt neu anlegen
+  useEffect(() => {
+    if (!autoCreate) return;
+    handleOpenEditor();
+    clearCreateRoute('invoices');
+  }, [autoCreate]);
+
+  // Direkt eine bestimmte Rechnung öffnen, sobald sie geladen ist (nur einmal je ID,
+  // die App-Route bleibt nach replaceState stehen)
+  const openedInvoiceIdRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!openInvoiceId || openedInvoiceIdRef.current === openInvoiceId) return;
+    const invoice = invoices.find(i => i.id === openInvoiceId);
+    if (!invoice) return;
+    openedInvoiceIdRef.current = openInvoiceId;
+    handleOpenEditor(invoice);
+    clearCreateRoute('invoices');
+  }, [openInvoiceId, invoices]);
 
   const handleCloseEditor = () => {
     setIsEditorOpen(false);
     setEditingInvoice(null);
   };
 
+  // Nur Entwürfe; freigegebene Rechnungen werden storniert
   const handleDelete = async (invoice: Invoice) => {
-    if (invoice.status !== 'draft') {
-      setConfirmModal({
-        isOpen: true,
-        title: 'Rechnung löschen',
-        message: 'Diese Rechnung wurde bereits versendet bzw. gemahnt. Das Löschen versendeter oder gemahnter Rechnungen kann die GoBD-Konformität verletzen und ist rechtlich problematisch. Sind Sie sicher, dass Sie fortfahren möchten?',
-        onConfirm: async () => {
-          try {
-            await deleteInvoice(invoice.id);
-          } catch (error) {
-            logger.error('Error deleting invoice', { error });
-            alert('Fehler beim Löschen der Rechnung. Bitte versuchen Sie es erneut.');
-          }
-        },
-        isDestructive: true,
-        isGoBDWarning: true
-      });
-    } else {
-      setConfirmModal({
-        isOpen: true,
-        title: 'Rechnung löschen',
-        message: `Möchten Sie die Rechnung ${invoice.invoiceNumber} wirklich löschen? Diese Aktion kann nicht rückgängig gemacht werden.`,
-        onConfirm: async () => {
-          try {
-            await deleteInvoice(invoice.id);
-          } catch (error) {
-            logger.error('Error deleting invoice', { error });
-            alert('Fehler beim Löschen der Rechnung. Bitte versuchen Sie es erneut.');
-          }
-        },
-        isDestructive: true
-      });
+    setConfirmModal({
+      isOpen: true,
+      title: 'Rechnung löschen',
+      message: `Möchten Sie die Rechnung ${invoice.invoiceNumber} wirklich löschen? Diese Aktion kann nicht rückgängig gemacht werden.`,
+      onConfirm: async () => {
+        try {
+          await deleteInvoice(invoice.id);
+        } catch (error) {
+          logger.error('Error deleting invoice', { error });
+          alert('Fehler beim Löschen der Rechnung: ' + (error as Error).message);
+        }
+      },
+      isDestructive: true
+    });
+  };
+
+  const handleCancelConfirm = async (reason: string, releaseSources: boolean) => {
+    if (!cancelRequest) return;
+    const { invoice, mode } = cancelRequest;
+    setIsCancelling(true);
+    try {
+      if (mode === 'cancel') {
+        const { cancellation } = await apiService.cancelInvoice(invoice.id, { reason, releaseSources });
+        await Promise.all([refreshInvoices(), refreshJobEntries(), refreshQuotes()]);
+        setCancelRequest(null);
+        setDetailsInvoice(null);
+        alert(`Rechnung ${invoice.invoiceNumber} storniert. Stornorechnung ${cancellation.invoiceNumber} wurde erstellt.`);
+        return;
+      }
+
+      // Stornieren und neu erstellen: erst den Entwurf anlegen, dann stornieren und die
+      // Quellen (Aufträge, Angebot) in derselben Transaktion auf den Entwurf umhängen.
+      const draft = await addInvoice(draftCopyOfInvoice(await withInvoiceContent(invoice)));
+      try {
+        await apiService.cancelInvoice(invoice.id, { reason, releaseSources: false, replacementInvoiceId: draft.id });
+      } catch (error) {
+        await deleteInvoice(draft.id).catch(() => undefined);
+        throw error;
+      }
+      await Promise.all([refreshInvoices(), refreshJobEntries(), refreshQuotes()]);
+      setCancelRequest(null);
+      setDetailsInvoice(null);
+      setEditingInvoice(draft);
+      setIsEditorOpen(true);
+    } catch (error) {
+      logger.error('Fehler beim Stornieren', { error: String(error), invoiceId: invoice.id });
+      if (!isPlanError(error)) alert('Fehler beim Stornieren: ' + (error as Error).message);
+    } finally {
+      setIsCancelling(false);
     }
   };
 
@@ -287,17 +332,23 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
     // Plan-Kontingent) → Dokument ohne Wasserzeichen. Ohne Freigabe trägt ein Entwurf
     // das Wasserzeichen; XRechnung ist dann nicht möglich.
     const downloadInvoiceFiles = async (invoice: Invoice, customer: Customer, delayMs: number) => {
+      // Erst alle Dateien erzeugen und archivieren, dann herunterladen: scheitert das Archiv,
+      // wird nichts ausgegeben (und releaseForOutput setzt die Freigabe zurück).
       const download = async (doc: Invoice) => {
-        for (let i = 0; i < formats.length; i++) {
-          const format = formats[i];
-          if (i > 0) {
-            await new Promise(resolve => setTimeout(resolve, delayMs));
-          }
-          const pdfBlob = await generateInvoicePDF(doc, { format, company, customer });
+        const files = [];
+        for (const format of formats) {
+          const blob = await generateInvoicePDF(doc, { format, company, customer });
           const filename = format === 'xrechnung'
             ? `${doc.invoiceNumber}_xrechnung.xml`
             : `${doc.invoiceNumber}.pdf`;
-          downloadBlob(pdfBlob, filename);
+          await archiveOutput(doc, 'invoice', format, blob, filename);
+          files.push({ blob, filename });
+        }
+        for (let i = 0; i < files.length; i++) {
+          if (i > 0) {
+            await new Promise(resolve => setTimeout(resolve, delayMs));
+          }
+          downloadBlob(files[i].blob, files[i].filename);
         }
       };
       if (markAsSent) {
@@ -459,6 +510,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
       try {
         let successCount = 0;
         let errorCount = 0;
+        let notArchived = 0;
         
         for (const invoice of emailModal.bulkInvoices) {
           try {
@@ -512,7 +564,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
 
             // Entwürfe werden vor dem Versand freigegeben (zählt gegen das Plan-Kontingent),
             // damit der Kunde kein Dokument mit Wasserzeichen erhält.
-            await releaseForOutput(invoice, status => updateInvoice(invoice.id, { status }), async released => {
+            const sent = await releaseForOutput(invoice, status => updateInvoice(invoice.id, { status }), async released => {
               const invoiceFormats = [];
               for (const format of formats) {
                 const pdfBlob = await generateInvoicePDF(released, { format, company, customer });
@@ -529,7 +581,9 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
               if (!result.success) {
                 throw new Error(`Email send failed: ${result.message}`);
               }
+              return result;
             });
+            if (sent.archived === false) notArchived++;
             
             successCount++;
           } catch (error) {
@@ -550,7 +604,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
           ? ` mit ${attachments.length} zusätzlichen Anhang${attachments.length > 1 ? 'en' : ''}`
           : '';
         
-        alert(`${successCount} Rechnung(en) erfolgreich versendet! (${formatLabels.join(', ')})${attachmentInfo}${errorCount > 0 ? ` - ${errorCount} Fehler` : ''}`);
+        alert(`${successCount} Rechnung(en) erfolgreich versendet! (${formatLabels.join(', ')})${attachmentInfo}${errorCount > 0 ? ` - ${errorCount} Fehler` : ''}${demoMailNote()}${notArchivedNote(notArchived)}`);
         
         // Clear selection and close modal
         setSelectedInvoiceIds([]);
@@ -615,7 +669,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
       // Entwürfe werden vor dem Versand freigegeben (zählt gegen das Plan-Kontingent),
       // damit der Kunde kein Dokument mit Wasserzeichen erhält.
       const invoiceToSend = emailModal.invoice;
-      await releaseForOutput(invoiceToSend, status => updateInvoice(invoiceToSend.id, { status }), async released => {
+      const sent = await releaseForOutput(invoiceToSend, status => updateInvoice(invoiceToSend.id, { status }), async released => {
         const invoiceFormats = [];
         for (const format of formats) {
           const pdfBlob = await generateInvoicePDF(released, { format, company, customer });
@@ -633,6 +687,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
         if (!result.success) {
           throw new Error(`Fehler beim E-Mail-Versand: ${result.message}`);
         }
+        return result;
       });
       
       const formatLabels = formats.map(f => {
@@ -647,7 +702,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
         ? ` mit ${attachments.length} zusätzlichen Anhang${attachments.length > 1 ? 'en' : ''}`
         : '';
       
-      alert(`Rechnung erfolgreich per E-Mail versendet! (${formatLabels.join(', ')})${attachmentInfo}`);
+      alert(`Rechnung erfolgreich per E-Mail versendet! (${formatLabels.join(', ')})${attachmentInfo}${demoMailNote()}${notArchivedNote(sent.archived === false ? 1 : 0)}`);
       
       // Close email dialog
       setEmailModal({ isOpen: false, invoice: null, customer: null, isBulkMode: false, bulkInvoices: [] });
@@ -673,6 +728,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
       case 'reminded_1x': return 'bg-orange-100 text-orange-800';
       case 'reminded_2x': return 'bg-orange-200 text-orange-900';
       case 'reminded_3x': return 'bg-red-200 text-red-900';
+      case 'cancelled': return 'bg-gray-100 text-gray-500 line-through';
       default: return 'bg-gray-100 text-gray-800';
     }
   };
@@ -686,9 +742,18 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
       case 'reminded_1x': return '1x gemahnt';
       case 'reminded_2x': return '2x gemahnt';
       case 'reminded_3x': return '3x gemahnt';
+      case 'cancelled': return 'Storniert';
       default: return status;
     }
   };
+
+  const getInvoiceStatusLabel = (invoice: Invoice) =>
+    invoice.invoiceType === 'cancellation' ? 'Stornorechnung' : getStatusLabel(invoice.status);
+
+  const cancellationNote = (invoice: Invoice) =>
+    invoice.cancelsInvoice ? `Storno zu ${invoice.cancelsInvoice.invoiceNumber}`
+      : invoice.cancelledByInvoice ? `Storniert durch ${invoice.cancelledByInvoice.invoiceNumber}`
+      : null;
 
   // Bulk operations functions
   const handleInvoiceSelection = (invoiceId: string, checked: boolean) => {
@@ -775,10 +840,6 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
       <InvoiceEditor
         invoice={editingInvoice}
         onClose={handleCloseEditor}
-        onCreateCustomer={() => {
-          logger.debug('onCreateCustomer called in InvoiceManagement');
-          setShowCustomerForm(true);
-        }}
         onNavigateToCustomers={() => onNavigate && onNavigate('customers')}
         onNavigateToSettings={() => onNavigate && onNavigate('settings')}
       />
@@ -886,11 +947,12 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
             className="px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
           >
             <option value="all">Alle Status</option>
-            <option value="not-paid">Alle außer bezahlt</option>
+            <option value="not-paid">Alle außer bezahlt/storniert</option>
             <option value="draft">Entwurf</option>
             <option value="sent">Versendet</option>
             <option value="paid">Bezahlt</option>
             <option value="overdue">Überfällig</option>
+            <option value="cancelled">Storniert</option>
           </select>
         </div>
       </div>
@@ -940,7 +1002,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
             </thead>
             <tbody className="bg-white divide-y divide-gray-200">
               {filteredInvoices.map((invoice) => (
-                <tr key={invoice.id} className="hover:bg-gray-50">
+                <tr key={invoice.id} onClick={(e) => { if ((e.target as HTMLElement).closest('button, a, input, label, select, textarea')) return; handleOpenEditor(invoice); }} className="cursor-pointer hover:bg-gray-50">
                   <td className="px-3 py-4 w-16">
                     <input
                       type="checkbox"
@@ -952,6 +1014,9 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
                   </td>
                   <td className="px-3 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
                     {invoice.invoiceNumber}
+                    {cancellationNote(invoice) && (
+                      <div className="text-xs font-normal text-gray-500">{cancellationNote(invoice)}</div>
+                    )}
                   </td>
                   <td className="px-3 py-4 whitespace-nowrap text-sm text-gray-900">
                     {invoice.customerName}
@@ -968,9 +1033,9 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
                   <td className="px-3 py-4 whitespace-nowrap">
                     <div className="flex flex-col space-y-1">
                       <span className={`inline-flex px-2 py-1 text-xs font-semibold rounded-full ${getStatusColor(invoice.status)}`}>
-                        {getStatusLabel(invoice.status)}
+                        {getInvoiceStatusLabel(invoice)}
                       </span>
-                      {invoice.status === 'draft' && (
+                      {(invoice.status === 'draft' || isUnsentCancellation(invoice, unarchivedIds)) && (
                         <button
                           className="bg-primary-light-custom hover:bg-primary-medium-custom text-primary-custom hover:text-primary-custom px-2 py-1 rounded-md transition-colors duration-200 shadow-sm flex items-center text-xs font-medium"
                           title="Per E-Mail versenden"
@@ -997,9 +1062,9 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
                       <button
                         onClick={() => handleOpenEditor(invoice)}
                         className="bg-primary-light-custom hover:bg-primary-medium-custom text-primary-custom hover:text-primary-custom p-1.5 rounded-md transition-colors duration-200 shadow-sm"
-                        title="Bearbeiten"
+                        title={invoice.status === 'draft' ? 'Bearbeiten' : 'Details'}
                       >
-                        <Edit className="h-3.5 w-3.5" />
+                        {invoice.status === 'draft' ? <Edit className="h-3.5 w-3.5" /> : <Info className="h-3.5 w-3.5" />}
                       </button>
                       <button
                         onClick={() => handlePreview(invoice)}
@@ -1032,13 +1097,24 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
                           <Mail className="h-3.5 w-3.5" />
                         )}
                       </button>
-                      <button
-                        onClick={() => handleDelete(invoice)}
-                        className="bg-red-100 hover:bg-red-200 text-red-700 hover:text-red-800 p-1.5 rounded-md transition-colors duration-200 shadow-sm"
-                        title="Löschen"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      {invoice.status === 'draft' && (
+                        <button
+                          onClick={() => handleDelete(invoice)}
+                          className="bg-red-100 hover:bg-red-200 text-red-700 hover:text-red-800 p-1.5 rounded-md transition-colors duration-200 shadow-sm"
+                          title="Löschen"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      {isCancellable(invoice) && (
+                        <button
+                          onClick={() => setCancelRequest({ invoice, mode: 'cancel' })}
+                          className="bg-red-100 hover:bg-red-200 text-red-700 hover:text-red-800 p-1.5 rounded-md transition-colors duration-200 shadow-sm"
+                          title="Stornieren"
+                        >
+                          <Ban className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -1073,7 +1149,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
           </div>
           
           {filteredInvoices.map((invoice) => (
-            <div key={invoice.id} className="p-4 border-b border-gray-200 last:border-b-0">
+            <div key={invoice.id} onClick={(e) => { if ((e.target as HTMLElement).closest('button, a, input, label, select, textarea')) return; handleOpenEditor(invoice); }} className="cursor-pointer p-4 border-b border-gray-200 last:border-b-0">
               <div className="flex items-start space-x-3">
                 <div className="flex-shrink-0 pt-1">
                   <input
@@ -1089,6 +1165,9 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
                   <div className="flex justify-between items-start mb-3">
                     <div className="flex-1 min-w-0">
                       <h3 className="text-sm font-medium text-gray-900 truncate">{invoice.invoiceNumber}</h3>
+                      {cancellationNote(invoice) && (
+                        <p className="text-xs text-gray-500 truncate">{cancellationNote(invoice)}</p>
+                      )}
                       <p className="text-sm text-gray-600 truncate">{invoice.customerName}</p>
                       <p className="text-xs text-gray-500 mt-1">
                         {new Date(invoice.issueDate).toLocaleDateString('de-DE')} - Fällig: {new Date(invoice.dueDate).toLocaleDateString('de-DE')}
@@ -1097,14 +1176,14 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
                     <div className="text-right ml-4">
                       <p className="text-sm font-medium text-gray-900">{formatCurrency(invoice.total, locale)}</p>
                       <span className={`inline-flex px-2 py-1 text-xs font-semibold rounded-full ${getStatusColor(invoice.status)}`}>
-                        {getStatusLabel(invoice.status)}
+                        {getInvoiceStatusLabel(invoice)}
                       </span>
                     </div>
                   </div>
 
                   {/* Action buttons for mobile */}
                   <div className="flex flex-wrap gap-2 mt-3">
-                    {invoice.status === 'draft' && (
+                    {(invoice.status === 'draft' || isUnsentCancellation(invoice, unarchivedIds)) && (
                       <button
                         className="bg-primary-light-custom hover:bg-primary-medium-custom text-primary-custom hover:text-primary-custom px-3 py-1 rounded-md transition-colors duration-200 shadow-sm flex items-center text-xs font-medium"
                         onClick={() => handleSendEmail(invoice)}
@@ -1127,9 +1206,9 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
                       <button
                         onClick={() => handleOpenEditor(invoice)}
                         className="bg-primary-light-custom hover:bg-primary-medium-custom text-primary-custom hover:text-primary-custom p-2 rounded-md transition-colors duration-200 shadow-sm"
-                        title="Bearbeiten"
+                        title={invoice.status === 'draft' ? 'Bearbeiten' : 'Details'}
                       >
-                        <Edit className="h-3 w-3" />
+                        {invoice.status === 'draft' ? <Edit className="h-3 w-3" /> : <Info className="h-3 w-3" />}
                       </button>
                       
                       <button
@@ -1166,13 +1245,24 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
                         )}
                       </button>
                       
-                      <button
-                        onClick={() => handleDelete(invoice)}
-                        className="bg-red-100 hover:bg-red-200 text-red-700 hover:text-red-800 p-2 rounded-md transition-colors duration-200 shadow-sm"
-                        title="Löschen"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
+                      {invoice.status === 'draft' && (
+                        <button
+                          onClick={() => handleDelete(invoice)}
+                          className="bg-red-100 hover:bg-red-200 text-red-700 hover:text-red-800 p-2 rounded-md transition-colors duration-200 shadow-sm"
+                          title="Löschen"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      )}
+                      {isCancellable(invoice) && (
+                        <button
+                          onClick={() => setCancelRequest({ invoice, mode: 'cancel' })}
+                          className="bg-red-100 hover:bg-red-200 text-red-700 hover:text-red-800 p-2 rounded-md transition-colors duration-200 shadow-sm"
+                          title="Stornieren"
+                        >
+                          <Ban className="h-3 w-3" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1197,8 +1287,28 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
         title={confirmModal.title}
         message={confirmModal.message}
         isDestructive={confirmModal.isDestructive}
-        isGoBDWarning={confirmModal.isGoBDWarning}
       />
+
+      {detailsInvoice && (
+        <InvoiceDetailsModal
+          invoice={invoices.find(inv => inv.id === detailsInvoice.id) ?? detailsInvoice}
+          locale={locale}
+          statusLabel={getInvoiceStatusLabel(invoices.find(inv => inv.id === detailsInvoice.id) ?? detailsInvoice)}
+          onClose={() => setDetailsInvoice(null)}
+          onDownload={invoice => { setDetailsInvoice(null); handleExport(invoice); }}
+          onCancel={(invoice, mode) => setCancelRequest({ invoice, mode })}
+        />
+      )}
+
+      {cancelRequest && (
+        <CancelInvoiceModal
+          invoice={cancelRequest.invoice}
+          mode={cancelRequest.mode}
+          isLoading={isCancelling}
+          onClose={() => setCancelRequest(null)}
+          onConfirm={handleCancelConfirm}
+        />
+      )}
       
       {/* Email Send Modal */}
       <EmailSendModal
@@ -1232,137 +1342,6 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
         initialIndex={documentPreview.initialIndex}
       />
 
-      {/* Customer Creation Modal */}
-      {showCustomerForm && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-[100] p-4">
-          <div className="bg-white rounded-xl p-4 lg:p-6 w-full max-w-md max-h-[90vh] overflow-y-auto shadow-2xl">
-            <h3 className="text-lg font-semibold text-gray-900 mb-4">
-              Neuer Kunde
-            </h3>
-            <form onSubmit={async (e) => {
-              e.preventDefault();
-              try {
-                await addCustomer(newCustomerData);
-                setNewCustomerData({
-                  name: '',
-                  email: '',
-                  address: '',
-                  postalCode: '',
-                  city: '',
-                  country: 'Deutschland',
-                  taxId: '',
-                  phone: ''
-                });
-                setShowCustomerForm(false);
-              } catch (error) {
-                logger.error('Error creating customer', { error });
-                alert('Fehler beim Erstellen des Kunden. Bitte versuchen Sie es erneut.');
-              }
-            }} className="space-y-4">
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Name *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={newCustomerData.name}
-                  onChange={(e) => setNewCustomerData({ ...newCustomerData, name: e.target.value })}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-custom"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  E-Mail
-                </label>
-                <input
-                  type="email"
-                  value={newCustomerData.email}
-                  onChange={(e) => setNewCustomerData({ ...newCustomerData, email: e.target.value })}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-custom"
-                  placeholder="optional"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Adresse *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={newCustomerData.address}
-                  onChange={(e) => setNewCustomerData({ ...newCustomerData, address: e.target.value })}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-custom"
-                />
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">
-                    PLZ *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={newCustomerData.postalCode}
-                    onChange={(e) => setNewCustomerData({ ...newCustomerData, postalCode: e.target.value })}
-                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-custom"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">
-                    Stadt *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={newCustomerData.city}
-                    onChange={(e) => setNewCustomerData({ ...newCustomerData, city: e.target.value })}
-                    className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-custom"
-                  />
-                </div>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Land *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={newCustomerData.country}
-                  onChange={(e) => setNewCustomerData({ ...newCustomerData, country: e.target.value })}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-custom"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">
-                  Telefon
-                </label>
-                <input
-                  type="tel"
-                  value={newCustomerData.phone}
-                  onChange={(e) => setNewCustomerData({ ...newCustomerData, phone: e.target.value })}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary-custom"
-                />
-              </div>
-              <div className="flex flex-col sm:flex-row gap-4 pt-4">
-                <button
-                  type="submit"
-                  className="flex-1 bg-primary-custom text-white py-2 px-4 rounded-xl hover:bg-primary-custom/90 transition-all duration-300 hover:scale-105"
-                >
-                  Kunde erstellen
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowCustomerForm(false)}
-                  className="flex-1 bg-gray-300 text-gray-700 py-2 px-4 rounded-xl hover:bg-gray-400 transition-all duration-300"
-                >
-                  Abbrechen
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

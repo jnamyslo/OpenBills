@@ -1,49 +1,54 @@
-import { pool, query } from '../database.js';
+import { pool } from '../database.js';
 import { findInvoiceById } from '../queries/invoiceQueries.js';
 import logger from '../utils/logger.js';
 import { validateDiscountFields } from '../utils/validation.js';
 import { countReleaseIfNeeded } from './quotaService.js';
+import { assertUpdateAllowed, assertDeleteAllowed } from '../utils/invoiceLock.js';
+import { computeDocumentTotals } from './documentTotalsService.js';
+import { loadActiveCustomer, assertCustomerChangeAllowed } from '../utils/customerArchive.js';
 
-export async function generateInvoiceNumber(issueDate) {
+/**
+ * Nächste Nummer im Kreis `<prefix>-YYYY-NNN` (Jahr aus dem Rechnungsdatum).
+ * RE nutzt die Startnummern aus yearly_invoice_start_numbers, ST (Storno) beginnt immer bei 1.
+ */
+export async function generateInvoiceNumber(issueDate, prefix = 'RE') {
   const client = await pool.connect();
   try {
     // Use the year from the issue date instead of current system year
     const invoiceYear = new Date(issueDate).getFullYear();
-    const yearPattern = `RE-${invoiceYear}-%`;
-    const lastInvoiceResult = await client.query('SELECT invoice_number FROM invoices WHERE invoice_number LIKE $1 ORDER BY created_at DESC LIMIT 1', [yearPattern]);
+    const yearPrefix = `${prefix}-${invoiceYear}-`;
+    const lastInvoiceResult = await client.query('SELECT invoice_number FROM invoices WHERE invoice_number LIKE $1 ORDER BY created_at DESC LIMIT 1', [`${yearPrefix}%`]);
 
     // Get year-specific invoice start number, fallback to 1 if not defined
-    const yearlyStartResult = await client.query('SELECT start_number FROM yearly_invoice_start_numbers WHERE year = $1', [invoiceYear]);
-    const yearStartNumber = yearlyStartResult.rows.length > 0 ? yearlyStartResult.rows[0].start_number : 1;
-
-    let invoiceNumber;
-    if (lastInvoiceResult.rows.length === 0) {
-      // No invoices for this year found - start with year-specific start number
-      invoiceNumber = `RE-${invoiceYear}-${String(yearStartNumber).padStart(3, '0')}`;
-    } else {
-      const lastInvoiceNumber = lastInvoiceResult.rows[0].invoice_number;
-      if (lastInvoiceNumber && lastInvoiceNumber.startsWith(`RE-${invoiceYear}-`)) {
-        const numberPart = lastInvoiceNumber.substring(`RE-${invoiceYear}-`.length); // Remove "RE-YYYY-" prefix
-        const lastNumber = parseInt(numberPart);
-        if (!isNaN(lastNumber)) {
-          // Continue from last number, but respect year start number as minimum
-          const nextNumber = Math.max(lastNumber + 1, yearStartNumber);
-          invoiceNumber = `RE-${invoiceYear}-${String(nextNumber).padStart(3, '0')}`;
-        } else {
-          invoiceNumber = `RE-${invoiceYear}-${String(yearStartNumber).padStart(3, '0')}`;
-        }
-      } else {
-        invoiceNumber = `RE-${invoiceYear}-${String(yearStartNumber).padStart(3, '0')}`;
-      }
+    let yearStartNumber = 1;
+    if (prefix === 'RE') {
+      const yearlyStartResult = await client.query('SELECT start_number FROM yearly_invoice_start_numbers WHERE year = $1', [invoiceYear]);
+      if (yearlyStartResult.rows.length > 0) yearStartNumber = yearlyStartResult.rows[0].start_number;
     }
 
-    return invoiceNumber;
+    let nextNumber = yearStartNumber;
+    const lastInvoiceNumber = lastInvoiceResult.rows[0]?.invoice_number;
+    if (lastInvoiceNumber && lastInvoiceNumber.startsWith(yearPrefix)) {
+      const lastNumber = parseInt(lastInvoiceNumber.substring(yearPrefix.length));
+      // Continue from last number, but respect year start number as minimum
+      if (!isNaN(lastNumber)) nextNumber = Math.max(lastNumber + 1, yearStartNumber);
+    }
+
+    return `${yearPrefix}${String(nextNumber).padStart(3, '0')}`;
   } finally {
     client.release();
   }
 }
 
+// 'cancelled' setzt ausschließlich der Storno-Service.
+const CREATABLE_STATUSES = ['draft', 'sent', 'paid', 'overdue', 'reminded_1x', 'reminded_2x', 'reminded_3x'];
+
 export async function createInvoice(data) {
+  if (data.status !== undefined && !CREATABLE_STATUSES.includes(data.status)) {
+    const err = new Error('Ungültiger Status für eine neue Rechnung.');
+    err.statusCode = 400;
+    throw err;
+  }
   const discountValidation = validateDiscountFields(data);
   if (!discountValidation.valid) {
     const err = new Error(discountValidation.message);
@@ -61,7 +66,6 @@ export async function createInvoice(data) {
     status = 'draft',
     globalDiscountType = null,
     globalDiscountValue = null,
-    globalDiscountAmount = null,
   } = data;
 
   const maxAttempts = 5;
@@ -77,90 +81,35 @@ export async function createInvoice(data) {
     try {
       await client.query('BEGIN');
 
-    // Get customer name
-    const customerResult = await client.query('SELECT name FROM customers WHERE id = $1', [customerId]);
-    if (customerResult.rows.length === 0) {
+    // Get customer name (archivierte Kunden: keine neuen Rechnungen)
+    const customer = await loadActiveCustomer(client, customerId);
+    if (!customer) {
       throw new Error('Customer not found');
     }
-    const customerName = customerResult.rows[0].name;
+    const customerName = customer.name;
 
-    // Calculate totals with discounts
-    let subtotalBeforeDiscounts = 0;
-    let totalItemDiscounts = 0;
-
-    // Gruppiere Items nach Steuersatz für die Steuerberechnung
-    const taxBreakdown = {};
-
-    const processedItems = items.map(item => {
-      // Berechne Item-Total vor Rabatt
-      const itemTotalBeforeDiscount = item.quantity * item.unitPrice;
-      subtotalBeforeDiscounts += itemTotalBeforeDiscount;
-
-      // Berechne Item-Rabatt
-      const itemDiscountAmount = item.discountAmount || 0;
-      totalItemDiscounts += itemDiscountAmount;
-
-      // Item-Total nach Item-Rabatt
-      const itemTotalAfterDiscount = itemTotalBeforeDiscount - itemDiscountAmount;
-
-      // Gruppiere nach Steuersatz für spätere Steuerberechnung
-      const taxRate = item.taxRate || 0;
-      if (!taxBreakdown[taxRate]) {
-        taxBreakdown[taxRate] = 0;
-      }
-      taxBreakdown[taxRate] += itemTotalAfterDiscount;
-
-      return {
-        ...item,
-        total: itemTotalAfterDiscount // Item-Total nach Rabatt (ohne Steuer)
-      };
-    });
-
-    // Subtotal nach Item-Rabatten
-    const subtotalAfterItemDiscounts = subtotalBeforeDiscounts - totalItemDiscounts;
-
-    // Global-Rabatt wird auf die bereits rabattierte Subtotal angewendet
-    const globalDiscAmount = globalDiscountAmount || 0;
-    const subtotalAfterAllDiscounts = subtotalAfterItemDiscounts - globalDiscAmount;
-
-    // Berechne Steuer proportional auf die rabattierte Subtotal
-    let taxAmount = 0;
-    if (globalDiscAmount > 0 && subtotalAfterItemDiscounts > 0) {
-      // Verteile Global-Rabatt proportional auf alle Steuersätze
-      const discountRatio = subtotalAfterAllDiscounts / subtotalAfterItemDiscounts;
-      Object.keys(taxBreakdown).forEach(rate => {
-        const taxableAmount = taxBreakdown[rate] * discountRatio;
-        taxAmount += taxableAmount * (parseFloat(rate) / 100);
-      });
-    } else {
-      // Keine Global-Rabatte: normale Steuerberechnung
-      Object.keys(taxBreakdown).forEach(rate => {
-        taxAmount += taxBreakdown[rate] * (parseFloat(rate) / 100);
-      });
-    }
-
-    const total = subtotalAfterAllDiscounts + taxAmount;
-
-    // Speichere die ursprüngliche Subtotal (vor Rabatten) in der DB für Reporting-Zwecke
-    const subtotal = subtotalBeforeDiscounts;
+    // Summen Cent-genau (Positionen, Gesamtrabatt je Steuersatz, Steuer je Satz gerundet)
+    const totals = await computeDocumentTotals(client, items, globalDiscountType, globalDiscountValue);
+    const { subtotal, taxAmount, total } = totals;
 
     // Insert invoice
     const invoiceResult = await client.query(`
       INSERT INTO invoices (invoice_number, customer_id, customer_name, issue_date, due_date, subtotal, tax_amount, total, status, notes, global_discount_type, global_discount_value, global_discount_amount)
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
       RETURNING *
-    `, [invoiceNumber, customerId, customerName, issueDate, dueDate, subtotal, taxAmount, total, status, notes, globalDiscountType, globalDiscountValue, globalDiscountAmount]);
+    `, [invoiceNumber, customerId, customerName, issueDate, dueDate, subtotal, taxAmount, total, status, notes, globalDiscountType, globalDiscountValue, totals.globalDiscountAmount]);
 
     const invoiceId = invoiceResult.rows[0].id;
 
     // Insert invoice items
-    for (let i = 0; i < processedItems.length; i++) {
-      const item = processedItems[i];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
       const itemOrder = item.order !== undefined ? item.order : (i + 1);
+      const line = totals.lines[i];
       await client.query(`
         INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, tax_rate, total, item_order, discount_type, discount_value, discount_amount)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-      `, [invoiceId, item.description, item.quantity, item.unitPrice, item.taxRate, item.total, itemOrder, item.discountType || null, item.discountValue || null, item.discountAmount || null]);
+      `, [invoiceId, item.description, item.quantity, item.unitPrice, item.taxRate, line.net, itemOrder, item.discountType || null, item.discountValue || null, line.discount || null]);
     }
 
     // Insert attachments if provided
@@ -207,7 +156,7 @@ export async function updateInvoice(id, data) {
     const updateData = data;
 
     // First, get the current invoice to preserve existing values
-    const currentInvoice = await client.query('SELECT * FROM invoices WHERE id = $1', [id]);
+    const currentInvoice = await client.query('SELECT * FROM invoices WHERE id = $1 FOR UPDATE', [id]);
 
     if (currentInvoice.rows.length === 0) {
       await client.query('ROLLBACK');
@@ -216,66 +165,39 @@ export async function updateInvoice(id, data) {
 
     const current = currentInvoice.rows[0];
 
-    // Recalculate totals if items are provided
-    let calculatedSubtotal = updateData.subtotal ?? current.subtotal;
-    let calculatedTaxAmount = updateData.taxAmount ?? current.tax_amount;
-    let calculatedTotal = updateData.total ?? current.total;
+    // Freigegebene Rechnungen: nur Statuswechsel (siehe utils/invoiceLock.js)
+    if (current.status !== 'draft' || updateData.status === 'cancelled') {
+      const [items, attachments, archive] = await Promise.all([
+        client.query('SELECT * FROM invoice_items WHERE invoice_id = $1 ORDER BY item_order', [id]),
+        client.query('SELECT id FROM invoice_attachments WHERE invoice_id = $1', [id]),
+        client.query(
+          "SELECT 1 FROM document_archive WHERE document_type IN ('invoice', 'reminder') AND document_id = $1 LIMIT 1",
+          [id]
+        ),
+      ]);
+      assertUpdateAllowed(current, items.rows, attachments.rows, updateData, archive.rows.length > 0);
 
-    if (updateData.items && Array.isArray(updateData.items)) {
-      // Recalculate totals with discounts
-      let subtotalBeforeDiscounts = 0;
-      let totalItemDiscounts = 0;
-
-      // Gruppiere Items nach Steuersatz für die Steuerberechnung
-      const taxBreakdown = {};
-
-      updateData.items.forEach(item => {
-        // Berechne Item-Total vor Rabatt
-        const itemTotalBeforeDiscount = item.quantity * item.unitPrice;
-        subtotalBeforeDiscounts += itemTotalBeforeDiscount;
-
-        // Berechne Item-Rabatt
-        const itemDiscountAmount = item.discountAmount || 0;
-        totalItemDiscounts += itemDiscountAmount;
-
-        // Item-Total nach Item-Rabatt
-        const itemTotalAfterDiscount = itemTotalBeforeDiscount - itemDiscountAmount;
-
-        // Gruppiere nach Steuersatz für spätere Steuerberechnung
-        const taxRate = item.taxRate || 0;
-        if (!taxBreakdown[taxRate]) {
-          taxBreakdown[taxRate] = 0;
-        }
-        taxBreakdown[taxRate] += itemTotalAfterDiscount;
-      });
-
-      // Subtotal nach Item-Rabatten
-      const subtotalAfterItemDiscounts = subtotalBeforeDiscounts - totalItemDiscounts;
-
-      // Global-Rabatt wird auf die bereits rabattierte Subtotal angewendet
-      const globalDiscAmount = updateData.globalDiscountAmount ?? current.global_discount_amount ?? 0;
-      const subtotalAfterAllDiscounts = subtotalAfterItemDiscounts - globalDiscAmount;
-
-      // Berechne Steuer proportional auf die rabattierte Subtotal
-      let taxAmount = 0;
-      if (globalDiscAmount > 0 && subtotalAfterItemDiscounts > 0) {
-        // Verteile Global-Rabatt proportional auf alle Steuersätze
-        const discountRatio = subtotalAfterAllDiscounts / subtotalAfterItemDiscounts;
-        Object.keys(taxBreakdown).forEach(rate => {
-          const taxableAmount = taxBreakdown[rate] * discountRatio;
-          taxAmount += taxableAmount * (parseFloat(rate) / 100);
-        });
-      } else {
-        // Keine Global-Rabatte: normale Steuerberechnung
-        Object.keys(taxBreakdown).forEach(rate => {
-          taxAmount += taxBreakdown[rate] * (parseFloat(rate) / 100);
-        });
-      }
-
-      calculatedTotal = subtotalAfterAllDiscounts + taxAmount;
-      calculatedSubtotal = subtotalBeforeDiscounts;
-      calculatedTaxAmount = taxAmount;
+      const status = updateData.status ?? current.status;
+      await client.query('UPDATE invoices SET status = $1 WHERE id = $2', [status, id]);
+      await countReleaseIfNeeded(client, 'invoices', id, status);
+      await client.query('COMMIT');
+      return await findInvoiceById(id);
     }
+
+    await assertCustomerChangeAllowed(client, current.customer_id, updateData.customerId);
+
+    // Summen nur neu berechnen, wenn Positionen mitkommen (sonst wie bisher übernehmen)
+    // null = Gesamtrabatt entfernt; nur ein fehlendes Feld übernimmt den gespeicherten Rabatt
+    const globalDiscountType = updateData.globalDiscountType !== undefined ? updateData.globalDiscountType : current.global_discount_type;
+    const globalDiscountValue = updateData.globalDiscountType !== undefined
+      ? (updateData.globalDiscountType ? updateData.globalDiscountValue : null)
+      : (updateData.globalDiscountValue ?? current.global_discount_value);
+    const totals = Array.isArray(updateData.items)
+      ? await computeDocumentTotals(client, updateData.items, globalDiscountType, globalDiscountValue)
+      : null;
+    const calculatedSubtotal = totals ? totals.subtotal : (updateData.subtotal ?? current.subtotal);
+    const calculatedTaxAmount = totals ? totals.taxAmount : (updateData.taxAmount ?? current.tax_amount);
+    const calculatedTotal = totals ? totals.total : (updateData.total ?? current.total);
 
     // Merge current values with updates (but preserve invoice number)
     const mergedData = {
@@ -289,9 +211,9 @@ export async function updateInvoice(id, data) {
       total: calculatedTotal,
       status: updateData.status ?? current.status,
       notes: updateData.notes ?? current.notes,
-      globalDiscountType: updateData.globalDiscountType ?? current.global_discount_type,
-      globalDiscountValue: updateData.globalDiscountValue ?? current.global_discount_value,
-      globalDiscountAmount: updateData.globalDiscountAmount ?? current.global_discount_amount,
+      globalDiscountType,
+      globalDiscountValue,
+      globalDiscountAmount: totals ? totals.globalDiscountAmount : (updateData.globalDiscountAmount ?? current.global_discount_amount),
       items: updateData.items // items are handled separately
     };
 
@@ -321,7 +243,7 @@ export async function updateInvoice(id, data) {
     ]);
 
     // Only update items if they are provided
-    if (updateData.items) {
+    if (totals) {
       // Delete existing items
       await client.query('DELETE FROM invoice_items WHERE invoice_id = $1', [id]);
 
@@ -330,15 +252,12 @@ export async function updateInvoice(id, data) {
         const item = updateData.items[i];
         const itemOrder = item.order !== undefined ? item.order : (i + 1);
 
-        // Berechne Item-Total nach Rabatt (ohne Steuer)
-        const itemTotalBeforeDiscount = item.quantity * item.unitPrice;
-        const itemDiscountAmount = item.discountAmount || 0;
-        const itemTotal = itemTotalBeforeDiscount - itemDiscountAmount;
+        const line = totals.lines[i];
 
         await client.query(`
           INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, tax_rate, total, item_order, discount_type, discount_value, discount_amount)
           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-        `, [id, item.description, item.quantity, item.unitPrice, item.taxRate, itemTotal, itemOrder, item.discountType || null, item.discountValue || null, item.discountAmount || null]);
+        `, [id, item.description, item.quantity, item.unitPrice, item.taxRate, line.net, itemOrder, item.discountType || null, item.discountValue || null, line.discount || null]);
       }
     }
 
@@ -376,6 +295,31 @@ export async function updateInvoice(id, data) {
 }
 
 export async function deleteInvoice(id) {
-  const result = await query('DELETE FROM invoices WHERE id = $1 RETURNING id', [id]);
-  return result.rows.length > 0;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows: [current] } = await client.query('SELECT status FROM invoices WHERE id = $1 FOR UPDATE', [id]);
+    if (!current) {
+      await client.query('ROLLBACK');
+      return false;
+    }
+    assertDeleteAllowed(current);
+    // Verknüpfte Quellen wieder abrechenbar machen (FK nur SET NULL, Status bliebe sonst invoiced/billed).
+    await client.query(
+      "UPDATE job_entries SET invoice_id = NULL, status = 'completed', updated_at = NOW() WHERE invoice_id = $1",
+      [id]
+    );
+    await client.query(
+      "UPDATE quotes SET converted_to_invoice_id = NULL, status = 'accepted' WHERE converted_to_invoice_id = $1",
+      [id]
+    );
+    await client.query('DELETE FROM invoices WHERE id = $1', [id]);
+    await client.query('COMMIT');
+    return true;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 }

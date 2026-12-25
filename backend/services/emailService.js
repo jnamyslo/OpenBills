@@ -1,17 +1,20 @@
 import nodemailer from 'nodemailer';
+import { isDemoMode, createDemoTransporter } from '../demo/index.js';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import { query } from '../database.js';
 import logger from '../utils/logger.js';
+import { decryptSmtpPass } from '../utils/smtpPassword.js';
+import { getMailRoute, createPlatformTransporter, getPlatformInstanceSender } from './mailRouting.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 // Escape HTML special characters to prevent HTML injection when embedding
 // user-supplied text (e.g. customText) into outbound email HTML.
-const escapeHtml = (text) => {
-  if (!text) return text;
-  return text
+export const escapeHtml = (text) => {
+  if (text === null || text === undefined) return text;
+  return String(text)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -47,7 +50,14 @@ const sanitizeFilename = (filename) => {
 };
 
 // SMTP Configuration
-const createTransporter = async () => {
+/** Betreff/Überschrift; `mailTitle` setzt die Route aus der DB (z. B. Stornorechnung). */
+const invoiceMailTitle = (invoiceData) => invoiceData.mailTitle || `Rechnung ${invoiceData.invoiceNumber}`;
+
+export const createTransporter = async () => {
+  if (isDemoMode()) return createDemoTransporter();
+  // Hosted-Tarife ohne eigenes SMTP versenden Kundenmails über den Plattform-Relay
+  if (await getMailRoute('customer') === 'platform') return createPlatformTransporter();
+
   // Try to get SMTP settings from database first
   try {
     const result = await query('SELECT * FROM smtp_settings WHERE id = 1 AND is_enabled = true');
@@ -60,7 +70,7 @@ const createTransporter = async () => {
         secure: settings.smtp_secure,
         auth: {
           user: settings.smtp_user,
-          pass: settings.smtp_pass,
+          pass: decryptSmtpPass(settings.smtp_pass),
         },
         connectionTimeout: 10000, // 10 seconds
         greetingTimeout: 10000, // 10 seconds
@@ -243,7 +253,21 @@ const saveEmailToHistory = async (emailData, status = 'sent', errorMessage = nul
 };
 
 // Function to get sender info from database settings or fallback to env
-const getSenderInfo = async () => {
+export const getSenderInfo = async () => {
+  if (await getMailRoute('customer') === 'platform') {
+    let company = null;
+    try {
+      company = (await query('SELECT name, email FROM company WHERE id = 1')).rows[0] ?? null;
+    } catch (error) {
+      logger.warn('Could not load company for platform sender:', error.message);
+    }
+    return {
+      email: getPlatformInstanceSender(),
+      name: company?.name || 'OpenBills',
+      replyTo: company?.email || undefined,
+    };
+  }
+
   try {
     const result = await query('SELECT email_from, email_from_name, smtp_user FROM smtp_settings WHERE id = 1 AND is_enabled = true');
     
@@ -390,7 +414,7 @@ export const sendInvoiceEmailMultiFormat = async (customerEmail, invoiceFormats,
 </head>
 <body>
   <div class="header">
-    <h1>Rechnung ${invoiceData.invoiceNumber}</h1>
+    <h1>${escapeHtml(invoiceMailTitle(invoiceData))}</h1>
   </div>
   
   <div class="content">
@@ -403,14 +427,14 @@ export const sendInvoiceEmailMultiFormat = async (customerEmail, invoiceFormats,
     ` : ''}
     
     <p style="margin: 25px 0;">
-      anbei erhalten Sie die Rechnung <strong>${invoiceData.invoiceNumber}</strong> über einen Betrag von <strong>${invoiceData.total.toFixed(2).replace('.', ',')} €</strong>.
+      anbei erhalten Sie die Rechnung <strong>${escapeHtml(invoiceData.invoiceNumber)}</strong> über einen Betrag von <strong>${invoiceData.total.toFixed(2).replace('.', ',')} €</strong>.
     </p>
     
     <div class="invoice-details">
       <table>
         <tr>
           <td>Rechnungsnummer:</td>
-          <td><strong>${invoiceData.invoiceNumber}</strong></td>
+          <td><strong>${escapeHtml(invoiceData.invoiceNumber)}</strong></td>
         </tr>
         <tr>
           <td>Rechnungsdatum:</td>
@@ -467,7 +491,7 @@ export const sendInvoiceEmailMultiFormat = async (customerEmail, invoiceFormats,
   <div class="footer">
     <p style="margin: 5px 0;">Bei Fragen stehen wir Ihnen gerne zur Verfügung.</p>
     <p style="margin: 5px 0;">Mit freundlichen Grüßen</p>
-    <p style="margin: 5px 0;"><strong>${senderInfo.name}</strong></p>
+    <p style="margin: 5px 0;"><strong>${escapeHtml(senderInfo.name)}</strong></p>
   </div>
 </body>
 </html>
@@ -522,8 +546,9 @@ export const sendInvoiceEmailMultiFormat = async (customerEmail, invoiceFormats,
         name: senderInfo.name,
         address: senderInfo.email
       },
+      replyTo: senderInfo.replyTo,
       to: customerEmail,
-      subject: `Rechnung ${invoiceData.invoiceNumber}`,
+      subject: invoiceMailTitle(invoiceData),
       html: emailHTML,
       attachments: emailAttachments
     };
@@ -533,7 +558,7 @@ export const sendInvoiceEmailMultiFormat = async (customerEmail, invoiceFormats,
       sender_email: senderInfo.email,
       sender_name: senderInfo.name,
       recipient_email: customerEmail,
-      subject: `Rechnung ${invoiceData.invoiceNumber}`,
+      subject: invoiceMailTitle(invoiceData),
       body_html: emailHTML,
       attachments: emailAttachments.map(att => ({ 
         filename: att.filename, 
@@ -603,7 +628,7 @@ export const sendInvoiceEmail = async (customerEmail, invoicePDF, invoiceData, f
     // Build email HTML content
     let emailHTML = `
       <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-        <h2>Rechnung ${invoiceData.invoiceNumber}</h2>
+        <h2>${escapeHtml(invoiceMailTitle(invoiceData))}</h2>
         
         <p>Sehr geehrte Damen und Herren,</p>`;
     
@@ -616,11 +641,11 @@ export const sendInvoiceEmail = async (customerEmail, invoicePDF, invoiceData, f
     }
     
     emailHTML += `
-        <p>anbei erhalten Sie die Rechnung ${invoiceData.invoiceNumber} über einen Betrag von <strong>€${invoiceData.total.toFixed(2)}</strong>.</p>
+        <p>anbei erhalten Sie die Rechnung ${escapeHtml(invoiceData.invoiceNumber)} über einen Betrag von <strong>€${invoiceData.total.toFixed(2)}</strong>.</p>
         
         <div style="background-color: #f9f9f9; padding: 15px; border-radius: 5px; margin: 20px 0;">
           <h3 style="margin-top: 0;">Rechnungsdetails:</h3>
-          <p><strong>Rechnungsnummer:</strong> ${invoiceData.invoiceNumber}</p>
+          <p><strong>Rechnungsnummer:</strong> ${escapeHtml(invoiceData.invoiceNumber)}</p>
           <p><strong>Rechnungsdatum:</strong> ${new Date(invoiceData.issueDate).toLocaleDateString('de-DE')}</p>
           <p><strong>Fälligkeitsdatum:</strong> ${(() => {
             const issueDate = new Date(invoiceData.issueDate);
@@ -667,7 +692,7 @@ export const sendInvoiceEmail = async (customerEmail, invoicePDF, invoiceData, f
         <p>Bei Fragen stehen wir Ihnen gerne zur Verfügung.</p>
         
         <p>Mit freundlichen Grüßen<br>
-        ${senderInfo.name || 'Ihr Team'}</p>
+        ${escapeHtml(senderInfo.name || 'Ihr Team')}</p>
         
         <hr style="margin-top: 30px; border: none; border-top: 1px solid #eee;">
         <p style="font-size: 12px; color: #666;">
@@ -709,8 +734,9 @@ export const sendInvoiceEmail = async (customerEmail, invoicePDF, invoiceData, f
         name: senderInfo.name,
         address: senderInfo.email
       },
+      replyTo: senderInfo.replyTo,
       to: customerEmail,
-      subject: `Rechnung ${invoiceData.invoiceNumber}`,
+      subject: invoiceMailTitle(invoiceData),
       html: emailHTML,
       attachments: emailAttachments
     };
@@ -720,7 +746,7 @@ export const sendInvoiceEmail = async (customerEmail, invoicePDF, invoiceData, f
       sender_email: senderInfo.email,
       sender_name: senderInfo.name,
       recipient_email: customerEmail,
-      subject: `Rechnung ${invoiceData.invoiceNumber}`,
+      subject: invoiceMailTitle(invoiceData),
       body_html: emailHTML,
       attachments: emailAttachments.map(att => ({ 
         filename: att.filename, 
@@ -770,7 +796,7 @@ export const testEmailConnection = async () => {
 };
 
 // Send Quote Email - uses frontend PDF generation for consistency
-export const sendQuoteEmail = async (customerEmails, quoteData, companySettings, customText = null, additionalAttachments = []) => {
+export const sendQuoteEmail = async (customerEmails, quoteData, companySettings, customText = null, additionalAttachments = [], responseLink = null) => {
   try {
     const transporter = await createTransporter();
     const senderInfo = await getSenderInfo();
@@ -810,7 +836,10 @@ Das Angebot ist gültig bis zum ${new Date(quoteData.validUntil).toLocaleDateStr
 
 Mit freundlichen Grüßen
 ${companySettings.name}
-    `.trim();
+    `.trim() + (responseLink ? `
+
+Angebot annehmen: ${responseLink}/annehmen
+Angebot ablehnen: ${responseLink}/ablehnen` : '');
 
     // Get colors
     const primaryColor = companySettings.primaryColor || companySettings.primary_color || '#2563eb';
@@ -915,7 +944,7 @@ ${companySettings.name}
 </head>
 <body>
   <div class="header">
-    <h1>Angebot ${quoteData.quoteNumber}</h1>
+    <h1>Angebot ${escapeHtml(quoteData.quoteNumber)}</h1>
   </div>
   
   <div class="content">
@@ -928,14 +957,14 @@ ${companySettings.name}
     ` : ''}
     
     <p style="margin: 25px 0;">
-      anbei erhalten Sie unser Angebot <strong>${quoteData.quoteNumber}</strong> über einen Betrag von <strong>${quoteData.total.toFixed(2).replace('.', ',')} €</strong>.
+      anbei erhalten Sie unser Angebot <strong>${escapeHtml(quoteData.quoteNumber)}</strong> über einen Betrag von <strong>${quoteData.total.toFixed(2).replace('.', ',')} €</strong>.
     </p>
     
     <div class="quote-details">
       <table>
         <tr>
           <td>Angebotsnummer:</td>
-          <td><strong>${quoteData.quoteNumber}</strong></td>
+          <td><strong>${escapeHtml(quoteData.quoteNumber)}</strong></td>
         </tr>
         <tr>
           <td>Angebotsdatum:</td>
@@ -964,12 +993,19 @@ ${companySettings.name}
     <p style="margin: 25px 0;">
       Das vollständige Angebot finden Sie im Anhang dieser E-Mail.
     </p>
+    ${responseLink ? `
+    <p style="margin: 25px 0 10px 0;">Sie können das Angebot direkt online annehmen oder ablehnen:</p>
+    <div style="text-align: center; margin: 0 0 25px 0;">
+      <a href="${escapeHtml(responseLink)}/annehmen" style="display: inline-block; background: ${primaryColor}; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 8px; font-weight: 600; margin: 5px;">Angebot annehmen</a>
+      <a href="${escapeHtml(responseLink)}/ablehnen" style="display: inline-block; background: #ffffff; color: #374151; text-decoration: none; padding: 11px 23px; border-radius: 8px; font-weight: 600; border: 1px solid #d1d5db; margin: 5px;">Angebot ablehnen</a>
+    </div>
+    ` : ''}
   </div>
   
   <div class="footer">
     <p style="margin: 5px 0;">Bei Fragen stehen wir Ihnen gerne zur Verfügung.</p>
     <p style="margin: 5px 0;">Mit freundlichen Grüßen</p>
-    <p style="margin: 5px 0;"><strong>${senderInfo.name}</strong></p>
+    <p style="margin: 5px 0;"><strong>${escapeHtml(senderInfo.name)}</strong></p>
   </div>
 </body>
 </html>
@@ -997,7 +1033,9 @@ ${companySettings.name}
 
     // Send email
     const info = await transporter.sendMail({
-      from: `"${senderInfo.name}" <${senderInfo.email}>`,
+      // Objektform: nodemailer kodiert den Namen selbst (Firmenname kann Anführungszeichen enthalten)
+      from: { name: senderInfo.name, address: senderInfo.email },
+      replyTo: senderInfo.replyTo,
       to: validEmails.join(', '),
       subject: `Angebot ${quoteData.quoteNumber} - ${companySettings.name}`,
       text: defaultText,
@@ -1210,7 +1248,7 @@ export const sendReminderEmail = async (customerEmails, reminderPDF, invoiceData
       <table>
         <tr>
           <td>Rechnungsnummer:</td>
-          <td><strong>${invoiceData.invoiceNumber}</strong></td>
+          <td><strong>${escapeHtml(invoiceData.invoiceNumber)}</strong></td>
         </tr>
         <tr>
           <td>Rechnungsdatum:</td>
@@ -1239,7 +1277,7 @@ export const sendReminderEmail = async (customerEmails, reminderPDF, invoiceData
     </div>
     
     <p style="margin: 25px 0;">
-      Bitte überweisen Sie den Betrag unter Angabe der Rechnungsnummer <strong>${invoiceData.invoiceNumber}</strong> auf unser Konto.
+      Bitte überweisen Sie den Betrag unter Angabe der Rechnungsnummer <strong>${escapeHtml(invoiceData.invoiceNumber)}</strong> auf unser Konto.
     </p>
     
     <p style="margin: 25px 0;">
@@ -1250,7 +1288,7 @@ export const sendReminderEmail = async (customerEmails, reminderPDF, invoiceData
   <div class="footer">
     <p style="margin: 5px 0;">Bei Fragen stehen wir Ihnen gerne zur Verfügung.</p>
     <p style="margin: 5px 0;">Mit freundlichen Grüßen</p>
-    <p style="margin: 5px 0;"><strong>${senderInfo.name}</strong></p>
+    <p style="margin: 5px 0;"><strong>${escapeHtml(senderInfo.name)}</strong></p>
   </div>
 </body>
 </html>
@@ -1310,7 +1348,9 @@ ${senderInfo.name}
     
     // Prepare email options
     const mailOptions = {
-      from: `"${senderInfo.name}" <${senderInfo.email}>`,
+      // Objektform: nodemailer kodiert den Namen selbst (Firmenname kann Anführungszeichen enthalten)
+      from: { name: senderInfo.name, address: senderInfo.email },
+      replyTo: senderInfo.replyTo,
       to: customerEmails.join(', '),
       subject: subject,
       text: plainBody,

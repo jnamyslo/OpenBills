@@ -3,13 +3,14 @@
  * Generates ZUGFeRD 2.1 compliant XML based on EN 16931 standard
  */
 
-import { PDFDocument, AFRelationship } from 'pdf-lib';
+import { finalizePdfABlob } from './pdfA';
+import { documentDate } from './pdfIdentity';
 import { Invoice } from '../../types';
 import { PDFOptions } from '../pdfGenerator';
-import logger from '../logger';
-import { escapeXML, formatAmountForXML, roundToCents, getCountryCode } from './xmlUtils';
+import { escapeXML, formatAmountForXML, roundToCents, getCountryCode, vatIdentifier } from './xmlUtils';
 import { hasOnlyZeroTaxRate, getTaxCategoryCode, getTaxExemptionReason } from './taxCalculations';
 import { calculateInvoiceWithDiscounts } from '../discountUtils';
+import { isCancellation, amountSign, toPositiveBase, cancelledInvoiceRef, cancellationNote } from './cancellation';
 
 /**
  * Generate ZUGFeRD XML string
@@ -17,42 +18,43 @@ import { calculateInvoiceWithDiscounts } from '../discountUtils';
  * @param options - PDF options with company and customer data
  * @returns ZUGFeRD XML string
  */
-export function generateZUGFeRDXML(invoice: Invoice, options: PDFOptions): string {
+export function generateZUGFeRDXML(source: Invoice, options: PDFOptions): string {
+  // Stornorechnung: 384 + Bezug (BG-3), Rechnen auf positiver Basis, Vorzeichen bei der Ausgabe
+  const cancellation = isCancellation(source);
+  const ref = cancellation ? cancelledInvoiceRef(source) : null;
+  const sign = amountSign(source);
+  const invoice = toPositiveBase(source);
+  /** Betrag mit Vorzeichen des Belegs (Storno negativ), nie "-0.00". */
+  const amount = (value: number) => formatAmountForXML(roundToCents(sign * value) || 0);
+  const date102 = (isoDate: string) => isoDate.replace(/-/g, '');
+
   // Use new payment information or fall back to legacy fields
   const paymentInfo = options.company.paymentInformation;
 
-  // Tax breakdown (sorted by rate), shared between header total and per-rate tax groups.
-  const taxBreakdownEntries = Object.entries(
-    calculateInvoiceWithDiscounts(
-      invoice.items,
-      { type: invoice.globalDiscountType, value: invoice.globalDiscountValue },
-      options.company.isSmallBusiness
-    ).taxBreakdown
-  ).sort(([rateA], [rateB]) => Number(rateA) - Number(rateB));
-  // BR-CO-14: header tax = sum of the already-rounded per-category amounts.
-  const headerTaxAmount = taxBreakdownEntries.reduce((sum, [, breakdown]) => sum + roundToCents(breakdown.taxAmount), 0);
-
-  const itemDiscountTotal = invoice.items?.reduce((sum, item) => sum + (item.discountAmount || 0), 0) || 0;
-  const globalDiscountAmount = invoice.globalDiscountAmount || 0;
-
-  // BR-CO-10: header line total = sum of line net amounts (item discounts already subtracted per line).
-  const headerLineExtensionAmount = roundToCents(invoice.subtotal - itemDiscountTotal);
-
-  // Global (document-level) discount modelled as one allowance per tax rate, split
-  // proportionally (see xrechnungGenerator for the derivation), so BR-CO-11/13 hold.
-  const subtotalAfterItemDiscounts = invoice.subtotal - itemDiscountTotal;
-  const globalRatio = globalDiscountAmount > 0 && subtotalAfterItemDiscounts > 0
-    ? globalDiscountAmount / subtotalAfterItemDiscounts
-    : 0;
-  const documentAllowances = globalDiscountAmount > 0
-    ? taxBreakdownEntries.map(([rate, breakdown]) => ({
-        rate,
-        categoryCode: getTaxCategoryCode(Number(rate), options.company.isSmallBusiness),
-        amount: roundToCents(globalRatio > 0 ? breakdown.taxableAmount * (globalRatio / (1 - globalRatio)) : 0),
-      }))
-    : [];
-  const allowanceTotalAmount = roundToCents(documentAllowances.reduce((sum, a) => sum + a.amount, 0));
-  const taxExclusiveAmount = roundToCents(headerLineExtensionAmount - allowanceTotalAmount);
+  // Alle Beträge aus der Cent-genauen Berechnung (BR-CO-10/13/14/15, BR-S-08), nicht aus den
+  // gespeicherten Summen: die können bei Rechnungen vor der Umstellung um einen Cent abweichen.
+  const calc = calculateInvoiceWithDiscounts(
+    invoice.items,
+    { type: invoice.globalDiscountType, value: invoice.globalDiscountValue },
+    options.company.isSmallBusiness
+  );
+  const taxBreakdownEntries = Object.entries(calc.taxBreakdown)
+    .sort(([rateA], [rateB]) => Number(rateA) - Number(rateB));
+  const headerTaxAmount = calc.taxAmount;
+  const headerLineExtensionAmount = calc.subtotalAfterItemDiscounts;
+  // Gesamtrabatt als ein Rabatt je Steuersatz (BR-CO-11/BR-S-08), Anteile ergeben in Summe den Gesamtrabatt
+  const documentAllowances = taxBreakdownEntries
+    .map(([rate, breakdown]) => ({
+      rate,
+      categoryCode: getTaxCategoryCode(Number(rate), options.company.isSmallBusiness),
+      amount: breakdown.globalDiscountShare ?? 0,
+    }))
+    .filter(allowance => allowance.amount > 0);
+  const allowanceTotalAmount = calc.globalDiscountAmount;
+  const taxExclusiveAmount = calc.discountedSubtotal;
+  const grandTotalAmount = calc.total;
+  // BT-48: USt-ID des Käufers (Pflicht bei Reverse Charge, BR-AE-02)
+  const buyerVatId = vatIdentifier(options.customer.taxId);
 
   // Generate proper ZUGFeRD 2.1 XML (EN 16931 compliant)
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -69,7 +71,7 @@ export function generateZUGFeRDXML(invoice: Invoice, options: PDFOptions): strin
   
 	<rsm:ExchangedDocument>
 		<ram:ID>${escapeXML(invoice.invoiceNumber)}</ram:ID>
-		<ram:TypeCode>380</ram:TypeCode>
+		<ram:TypeCode>${cancellation ? '384' : '380'}</ram:TypeCode>
 		<ram:IssueDateTime>
 			<udt:DateTimeString format="102">${new Date(invoice.issueDate).toISOString().split('T')[0].replace(/-/g, '')}</udt:DateTimeString>
 		</ram:IssueDateTime>
@@ -85,7 +87,7 @@ export function generateZUGFeRDXML(invoice: Invoice, options: PDFOptions): strin
           ? getTaxExemptionReason(getTaxCategoryCode(0, options.company.isSmallBusiness))
           : '';
 
-        return [bankInfo, reverseChargeNote].filter(Boolean).join('\n');
+        return [cancellation ? escapeXML(cancellationNote(source)) : '', bankInfo, reverseChargeNote].filter(Boolean).join('\n');
       })()}</ram:Content>
 		</ram:IncludedNote>
 	</rsm:ExchangedDocument>
@@ -112,23 +114,23 @@ export function generateZUGFeRDXML(invoice: Invoice, options: PDFOptions): strin
 				</ram:NetPriceProductTradePrice>
 			</ram:SpecifiedLineTradeAgreement>
 			<ram:SpecifiedLineTradeDelivery>
-				<ram:BilledQuantity unitCode="C62">${item.quantity}</ram:BilledQuantity>
+				<ram:BilledQuantity unitCode="C62">${sign * item.quantity}</ram:BilledQuantity>
 			</ram:SpecifiedLineTradeDelivery>
 			<ram:SpecifiedLineTradeSettlement>
 				<ram:ApplicableTradeTax>
 					<ram:TypeCode>VAT</ram:TypeCode>
 					<ram:CategoryCode>${getTaxCategoryCode(effectiveTaxRate, options.company.isSmallBusiness)}</ram:CategoryCode>
 					<ram:RateApplicablePercent>${effectiveTaxRate}</ram:RateApplicablePercent>
-				</ram:ApplicableTradeTax>${(item.discountAmount || 0) > 0 ? `
+				</ram:ApplicableTradeTax>${calc.lines[index].discount > 0 ? `
 				<ram:SpecifiedTradeAllowanceCharge>
 					<ram:ChargeIndicator>
 						<udt:Indicator>false</udt:Indicator>
 					</ram:ChargeIndicator>
-					<ram:ActualAmount>${formatAmountForXML(item.discountAmount || 0)}</ram:ActualAmount>
+					<ram:ActualAmount>${amount(calc.lines[index].discount)}</ram:ActualAmount>
 					<ram:Reason>Rabatt</ram:Reason>
 				</ram:SpecifiedTradeAllowanceCharge>` : ''}
 				<ram:SpecifiedTradeSettlementLineMonetarySummation>
-					<ram:LineTotalAmount>${formatAmountForXML((item.quantity * item.unitPrice) - (item.discountAmount || 0))}</ram:LineTotalAmount>
+					<ram:LineTotalAmount>${amount(calc.lines[index].net)}</ram:LineTotalAmount>
 				</ram:SpecifiedTradeSettlementLineMonetarySummation>
 			</ram:SpecifiedLineTradeSettlement>
 		</ram:IncludedSupplyChainTradeLineItem>`;
@@ -172,13 +174,16 @@ export function generateZUGFeRDXML(invoice: Invoice, options: PDFOptions): strin
 				</ram:PostalTradeAddress>
 				<ram:URIUniversalCommunication>
 					<ram:URIID schemeID="EM">${options.customer.email || 'kunde@example.de'}</ram:URIID>
-				</ram:URIUniversalCommunication>
+				</ram:URIUniversalCommunication>${buyerVatId ? `
+				<ram:SpecifiedTaxRegistration>
+					<ram:ID schemeID="VA">${escapeXML(buyerVatId)}</ram:ID>
+				</ram:SpecifiedTaxRegistration>` : ''}
 			</ram:BuyerTradeParty>
 		</ram:ApplicableHeaderTradeAgreement>
 		<ram:ApplicableHeaderTradeDelivery>
 			<ram:ActualDeliverySupplyChainEvent>
 				<ram:OccurrenceDateTime>
-					<udt:DateTimeString format="102">${new Date(invoice.issueDate).toISOString().split('T')[0].replace(/-/g, '')}</udt:DateTimeString>
+					<udt:DateTimeString format="102">${ref ? date102(ref.issueDate) : new Date(invoice.issueDate).toISOString().split('T')[0].replace(/-/g, '')}</udt:DateTimeString>
 				</ram:OccurrenceDateTime>
 			</ram:ActualDeliverySupplyChainEvent>
 		</ram:ApplicableHeaderTradeDelivery>
@@ -200,10 +205,10 @@ export function generateZUGFeRDXML(invoice: Invoice, options: PDFOptions): strin
 					const categoryCode = getTaxCategoryCode(Number(rate), options.company.isSmallBusiness);
 					const exemptionReason = getTaxExemptionReason(categoryCode);
 					return `<ram:ApplicableTradeTax>
-				<ram:CalculatedAmount>${formatAmountForXML(roundToCents(breakdown.taxAmount))}</ram:CalculatedAmount>
+				<ram:CalculatedAmount>${amount(breakdown.taxAmount)}</ram:CalculatedAmount>
 				<ram:TypeCode>VAT</ram:TypeCode>${exemptionReason ? `
 				<ram:ExemptionReason>${escapeXML(exemptionReason)}</ram:ExemptionReason>` : ''}
-				<ram:BasisAmount>${formatAmountForXML(breakdown.taxableAmount)}</ram:BasisAmount>
+				<ram:BasisAmount>${amount(breakdown.taxableAmount)}</ram:BasisAmount>
 				<ram:CategoryCode>${categoryCode}</ram:CategoryCode>
 				<ram:RateApplicablePercent>${rate}</ram:RateApplicablePercent>
 			</ram:ApplicableTradeTax>`;
@@ -212,7 +217,7 @@ export function generateZUGFeRDXML(invoice: Invoice, options: PDFOptions): strin
 				<ram:ChargeIndicator>
 					<udt:Indicator>false</udt:Indicator>
 				</ram:ChargeIndicator>
-				<ram:ActualAmount>${formatAmountForXML(allowance.amount)}</ram:ActualAmount>
+				<ram:ActualAmount>${amount(allowance.amount)}</ram:ActualAmount>
 				<ram:Reason>Rabatt</ram:Reason>
 				<ram:CategoryTradeTax>
 					<ram:TypeCode>VAT</ram:TypeCode>
@@ -227,64 +232,41 @@ export function generateZUGFeRDXML(invoice: Invoice, options: PDFOptions): strin
 				</ram:DueDateDateTime>
 			</ram:SpecifiedTradePaymentTerms>
 			<ram:SpecifiedTradeSettlementHeaderMonetarySummation>
-				<ram:LineTotalAmount>${formatAmountForXML(headerLineExtensionAmount)}</ram:LineTotalAmount>
-				${allowanceTotalAmount > 0 ? `<ram:AllowanceTotalAmount>${formatAmountForXML(allowanceTotalAmount)}</ram:AllowanceTotalAmount>` : ''}
-				<ram:TaxBasisTotalAmount>${formatAmountForXML(taxExclusiveAmount)}</ram:TaxBasisTotalAmount>
-				<ram:TaxTotalAmount currencyID="EUR">${formatAmountForXML(headerTaxAmount)}</ram:TaxTotalAmount>
-				<ram:GrandTotalAmount>${formatAmountForXML(invoice.total)}</ram:GrandTotalAmount>
-				<ram:DuePayableAmount>${formatAmountForXML(invoice.total)}</ram:DuePayableAmount>
-			</ram:SpecifiedTradeSettlementHeaderMonetarySummation>
+				<ram:LineTotalAmount>${amount(headerLineExtensionAmount)}</ram:LineTotalAmount>
+				${allowanceTotalAmount > 0 ? `<ram:AllowanceTotalAmount>${amount(allowanceTotalAmount)}</ram:AllowanceTotalAmount>` : ''}
+				<ram:TaxBasisTotalAmount>${amount(taxExclusiveAmount)}</ram:TaxBasisTotalAmount>
+				<ram:TaxTotalAmount currencyID="EUR">${amount(headerTaxAmount)}</ram:TaxTotalAmount>
+				<ram:GrandTotalAmount>${amount(grandTotalAmount)}</ram:GrandTotalAmount>
+				<ram:DuePayableAmount>${amount(grandTotalAmount)}</ram:DuePayableAmount>
+			</ram:SpecifiedTradeSettlementHeaderMonetarySummation>${ref ? `
+			<ram:InvoiceReferencedDocument>
+				<ram:IssuerAssignedID>${escapeXML(ref.invoiceNumber)}</ram:IssuerAssignedID>
+				<ram:FormattedIssueDateTime>
+					<qdt:DateTimeString format="102">${date102(ref.issueDate)}</qdt:DateTimeString>
+				</ram:FormattedIssueDateTime>
+			</ram:InvoiceReferencedDocument>` : ''}
 		</ram:ApplicableHeaderTradeSettlement>
 	</rsm:SupplyChainTradeTransaction>
 </rsm:CrossIndustryInvoice>`;
 }
 
 /**
- * Embed ZUGFeRD XML data into a PDF/A-3 compliant document
- * @param pdfBuffer - Original PDF as ArrayBuffer
- * @param invoice - Invoice data
- * @param options - PDF options
- * @returns Promise with Blob containing PDF with embedded XML
+ * Bettet das ZUGFeRD-XML als `factur-x.xml` in ein PDF/A-3b ein.
+ * Wirft bei Fehlern: ein PDF ohne XML darf nicht als ZUGFeRD ausgegeben oder archiviert werden.
  */
 export async function embedZUGFeRDXMLIntoPDF(pdfBuffer: ArrayBuffer, invoice: Invoice, options: PDFOptions): Promise<Blob> {
-  try {
-    const pdfDoc = await PDFDocument.load(pdfBuffer);
-    const xmlData = generateZUGFeRDXML(invoice, options);
-    
-    if (!xmlData || xmlData.trim().length === 0) {
-      throw new Error('Generated ZUGFeRD XML is empty');
-    }
-    
-    const xmlBytes = new TextEncoder().encode(xmlData);
-    
-    pdfDoc.setTitle(`Rechnung ${invoice.invoiceNumber}`);
-    pdfDoc.setSubject(`ZUGFeRD invoice ${invoice.invoiceNumber}`);
-    pdfDoc.setKeywords(['ZUGFeRD', 'invoice', 'electronic invoice', 'EN 16931']);
-    pdfDoc.setProducer('OpenBills');
-    pdfDoc.setCreator('OpenBills');
-    pdfDoc.setCreationDate(new Date());
-    pdfDoc.setModificationDate(new Date());
-    
-    await pdfDoc.attach(xmlBytes, 'ZUGFeRD-invoice.xml', {
-      mimeType: 'application/xml',
-      description: 'ZUGFeRD invoice data',
-      creationDate: new Date(),
-      modificationDate: new Date(),
-      afRelationship: AFRelationship.Alternative,
-    });
-    
-    const pdfBytes = await pdfDoc.save({
-      useObjectStreams: false,
-      addDefaultPage: false,
-      objectsPerTick: 50
-    });
-    
-    return new Blob([pdfBytes], { type: 'application/pdf' });
-    
-  } catch (error) {
-    logger.error('Error embedding ZUGFeRD XML into PDF:', error instanceof Error ? error.message : String(error));
-    return new Blob([pdfBuffer], { type: 'application/pdf' });
+  const xml = generateZUGFeRDXML(invoice, options);
+  if (!xml.trim()) {
+    throw new Error('ZUGFeRD-XML ist leer');
   }
+  return finalizePdfABlob(
+    pdfBuffer,
+    {
+      title: `${isCancellation(invoice) ? 'Stornorechnung' : 'Rechnung'} ${invoice.invoiceNumber}`,
+      date: documentDate(invoice.issueDate),
+    },
+    { xml, conformanceLevel: 'XRECHNUNG' }
+  );
 }
 
 
