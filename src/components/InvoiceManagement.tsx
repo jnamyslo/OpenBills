@@ -603,7 +603,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
           ? ` mit ${attachments.length} zusätzlichen Anhang${attachments.length > 1 ? 'en' : ''}`
           : '';
         
-        alert(`${successCount} Rechnung(en) erfolgreich versendet! (${formatLabels.join(', ')})${attachmentInfo}${embeddedCount > 0 ? ' – Anhänge eingebettet' : ''}${errorCount > 0 ? ` - ${errorCount} Fehler` : ''}${mailNotes.length > 0 ? `\n${mailNotes.join('\n')}` : ''}${demoMailNote()}${notArchivedNote(notArchived)}`);
+        alert(`${successCount} Rechnung(en) erfolgreich versendet! (${formatLabels.join(', ')})${attachmentInfo}${embeddedCount > 0 ? ' – Anhänge in die PDF eingefügt' : ''}${errorCount > 0 ? ` - ${errorCount} Fehler` : ''}${mailNotes.length > 0 ? `\n${mailNotes.join('\n')}` : ''}${demoMailNote()}${notArchivedNote(notArchived)}`);
         
         // Clear selection and close modal
         setSelectedInvoiceIds([]);
@@ -696,7 +696,7 @@ export function InvoiceManagement({ initialFilter, initialSearchTerm, onNavigate
         ? ` mit ${attachments.length} zusätzlichen Anhang${attachments.length > 1 ? 'en' : ''}`
         : '';
       
-      alert(`Rechnung erfolgreich per E-Mail versendet! (${formatLabels.join(', ')})${attachmentInfo}${sent.embedded ? ' – Anhänge eingebettet' : ''}${separateMailNote(sent)}${demoMailNote()}${notArchivedNote(sent.result.archived === false ? 1 : 0)}`);
+      alert(`Rechnung erfolgreich per E-Mail versendet! (${formatLabels.join(', ')})${attachmentInfo}${sent.embedded ? ' – Anhänge in die PDF eingefügt' : ''}${separateMailNote(sent)}${demoMailNote()}${notArchivedNote(sent.result.archived === false ? 1 : 0)}`);
       
       // Close email dialog
       setEmailModal({ isOpen: false, invoice: null, customer: null, isBulkMode: false, bulkInvoices: [] });

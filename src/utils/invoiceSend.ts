@@ -3,6 +3,7 @@ import type { Company, Customer, Invoice } from '../types';
 import { blobToBase64 } from './blobUtils';
 import logger from './logger';
 import { purposeEmails } from './mailRouting';
+import { classifyAttachments } from './pdf/mergeAttachments';
 import { generateInvoicePDF } from './pdfGenerator';
 
 export const MAX_EMBEDDED_PDF_BYTES = 15 * 1024 * 1024;
@@ -26,16 +27,18 @@ export interface SendInvoiceRoutedResult {
   result: MailSendResult;
   separateMail: SeparateMailStatus;
   embedded: boolean;
-  /** Einbetten wurde versucht, aber nicht verwendet (zu groß / Fehler). */
+  /** Mindestens ein Anhang wurde nicht in die PDF übernommen (nicht zusammenführbar / zu groß / Fehler). */
   fellBack: boolean;
   /** Adressen der separaten Anhänge-Mail, `[]` wenn keine gesendet wurde. */
   separateRecipients: string[];
 }
 
+type AttachmentOption = { embeddedFiles: Attachment[] } | { appendedFiles: Attachment[] };
+
 async function renderFormats(
   p: SendInvoiceRoutedParams,
   formats: InvoiceFormat[],
-  embeddedFiles?: Attachment[]
+  attachmentOption?: AttachmentOption
 ) {
   const out: { format: InvoiceFormat; content: string }[] = [];
   for (const format of formats) {
@@ -43,9 +46,9 @@ async function renderFormats(
       format,
       company: p.company,
       customer: p.customer,
-      ...(embeddedFiles ? { embeddedFiles } : {}),
+      ...attachmentOption,
     });
-    if (embeddedFiles && blob.size > MAX_EMBEDDED_PDF_BYTES) {
+    if (attachmentOption && blob.size > MAX_EMBEDDED_PDF_BYTES) {
       throw new Error('Rechnungs-PDF mit eingebetteten Anhängen ist zu groß');
     }
     out.push({ format, content: await blobToBase64(blob) });
@@ -70,6 +73,29 @@ async function sendSeparately(
   }
 }
 
+async function renderWithAttachments(p: SendInvoiceRoutedParams) {
+  const { attachments } = p;
+  try {
+    if ((p.company.attachmentEmbedMode ?? 'pages') === 'files') {
+      const invoiceFormats = await renderFormats(p, ['zugferd'], { embeddedFiles: attachments });
+      return { invoiceFormats, included: attachments.length, rest: [] as Attachment[] };
+    }
+    const { mergeable, separate } = await classifyAttachments(attachments);
+    const invoiceFormats = await renderFormats(
+      p,
+      ['zugferd'],
+      mergeable.length > 0 ? { appendedFiles: mergeable } : undefined
+    );
+    return { invoiceFormats, included: mergeable.length, rest: separate };
+  } catch (error) {
+    logger.warn('Anhänge konnten nicht in die PDF übernommen werden, Fallback ohne Anhänge', {
+      invoice: p.invoice.invoiceNumber,
+      message: error instanceof Error ? error.message : String(error),
+    });
+    return { invoiceFormats: await renderFormats(p, ['zugferd']), included: 0, rest: attachments };
+  }
+}
+
 export async function sendInvoiceRouted(p: SendInvoiceRoutedParams): Promise<SendInvoiceRoutedResult> {
   const { invoice, customer, attachments } = p;
 
@@ -86,22 +112,12 @@ export async function sendInvoiceRouted(p: SendInvoiceRoutedParams): Promise<Sen
     return { result, separateMail: 'none', embedded: false, fellBack: false, separateRecipients: [] };
   }
 
-  let embedded = true;
-  let invoiceFormats: { format: InvoiceFormat; content: string }[];
-  try {
-    invoiceFormats = await renderFormats(p, ['zugferd'], attachments);
-  } catch (error) {
-    logger.warn('Einbetten der Anhänge fehlgeschlagen, Fallback ohne Einbettung', {
-      invoice: invoice.invoiceNumber,
-      message: error instanceof Error ? error.message : String(error),
-    });
-    embedded = false;
-    invoiceFormats = await renderFormats(p, ['zugferd']);
-  }
+  const { invoiceFormats, included, rest } = await renderWithAttachments(p);
+  const embedded = included > 0;
 
-  const deliveryNoteEmails = embedded ? [] : purposeEmails(customer, 'delivery_note');
-  const separate = !embedded && deliveryNoteEmails.length > 0;
-  const looseAttachments = embedded || separate ? [] : attachments;
+  const deliveryNoteEmails = rest.length > 0 ? purposeEmails(customer, 'delivery_note') : [];
+  const separate = deliveryNoteEmails.length > 0;
+  const looseAttachments = separate ? [] : rest;
 
   const result = await apiService.sendInvoiceEmailMultiFormat(
     p.recipients,
@@ -112,12 +128,12 @@ export async function sendInvoiceRouted(p: SendInvoiceRoutedParams): Promise<Sen
   );
 
   const separateMail =
-    separate && result.success ? await sendSeparately(deliveryNoteEmails, invoice, attachments) : 'none';
+    separate && result.success ? await sendSeparately(deliveryNoteEmails, invoice, rest) : 'none';
   return {
     result,
     separateMail,
     embedded,
-    fellBack: !embedded,
+    fellBack: rest.length > 0,
     separateRecipients: separateMail === 'none' ? [] : deliveryNoteEmails,
   };
 }
@@ -131,10 +147,10 @@ export function separateMailNote(
     return ` – ACHTUNG: Die Anhänge-Mail${invoiceNumber ? ` zu ${invoiceNumber}` : ''} an ${addresses} ist fehlgeschlagen und muss separat versendet werden.`;
   }
   if (r.fellBack && r.separateMail === 'sent') {
-    return ` – Anhänge konnten nicht eingebettet werden und wurden separat an ${addresses} versendet.`;
+    return ` – Anhänge konnten nicht in die Rechnungs-PDF eingefügt werden und wurden separat an ${addresses} versendet.`;
   }
   if (r.fellBack) {
-    return ' – Anhänge konnten nicht eingebettet werden und hängen lose an der Rechnungsmail.';
+    return ' – Anhänge konnten nicht in die Rechnungs-PDF eingefügt werden und hängen lose an der Rechnungsmail.';
   }
   return '';
 }

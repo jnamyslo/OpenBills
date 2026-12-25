@@ -406,7 +406,7 @@ export function EmailSendModal({
             {embedOnly && (
               <div className="mt-3 p-3 bg-blue-50 border border-blue-200 rounded-lg">
                 <p className="text-xs text-blue-800">
-                  Für diesen Kunden wird nur ZUGFeRD versendet; Anhänge werden in die E-Rechnung eingebettet.
+                  Für diesen Kunden wird nur ZUGFeRD versendet; Anhänge werden in die E-Rechnung integriert.
                 </p>
               </div>
             )}

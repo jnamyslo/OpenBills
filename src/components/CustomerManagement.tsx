@@ -1084,7 +1084,7 @@ export function CustomerManagement({ autoCreate }: CustomerManagementProps = {})
                 )}
                 <p className="text-xs text-gray-500 mt-2">
                   Ist für eine Verwendung keine Adresse hinterlegt, gelten die allgemeinen Adressen.{' '}
-                  Lieferschein-Adressen werden nur genutzt, wenn Anhänge nicht in die E-Rechnung eingebettet werden können (Option „Anhänge in die E-Rechnung einbetten“ aktiv).
+                  Lieferschein-Adressen werden nur genutzt, wenn Anhänge nicht in die E-Rechnung eingefügt werden können (z. B. Word-Dateien).
                 </p>
               </div>
 
@@ -1096,7 +1096,7 @@ export function CustomerManagement({ autoCreate }: CustomerManagementProps = {})
                     onChange={(e) => setFormData({ ...formData, embedAttachments: e.target.checked })}
                     className="rounded border-gray-300"
                   />
-                  <span>Anhänge in die E-Rechnung einbetten (nur ZUGFeRD, eine E-Mail pro Rechnung)</span>
+                  <span>Anhänge in die E-Rechnung einfügen (nur ZUGFeRD, eine E-Mail pro Rechnung)</span>
                 </label>
               </div>
 
