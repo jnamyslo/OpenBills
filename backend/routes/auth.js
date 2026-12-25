@@ -26,7 +26,6 @@ const router = express.Router();
 const MAX_PASSWORD_LENGTH = 128;
 
 const INVALID_LOGIN = { error: 'E-Mail oder Passwort falsch' };
-const ACCOUNT_LOCKED = { error: 'Konto vorübergehend gesperrt', code: 'ACCOUNT_LOCKED' };
 const INVALID_CODE = { error: 'Code ungültig', code: 'INVALID_CODE' };
 
 // Account+IP: ein Angreifer kann so nicht den Login des Kontos von anderen IPs blockieren.
@@ -92,9 +91,17 @@ router.post('/login', async (req, res) => {
 
     const user = await findUserByEmail(normalized);
     const usable = user && user.is_active;
+    const locked = Boolean(usable && isLocked(user));
     let valid = false;
     if (password.length <= MAX_PASSWORD_LENGTH) {
-      valid = usable ? await verifyPassword(user.password_hash, password) : await verifyDummyPassword(password);
+      // Gesperrte Konten werden nicht gegen das Passwort geprüft: sonst verriete die Antwort ein richtiges Passwort.
+      valid = usable && !locked ? await verifyPassword(user.password_hash, password) : await verifyDummyPassword(password);
+    }
+
+    if (locked) {
+      // Kein Fehlversuch zählen: Versuche während der Sperre dürfen sie nicht verlängern.
+      await audit(req, { action: 'auth.login_failed', user, entityType: 'users', entityId: user.id, details: { reason: 'locked' } });
+      return res.status(401).json(INVALID_LOGIN);
     }
 
     if (!valid) {
@@ -106,13 +113,6 @@ router.post('/login', async (req, res) => {
         entityId: usable ? user.id : null,
       });
       return res.status(401).json(INVALID_LOGIN);
-    }
-
-    // Sperre erst nach korrektem Passwort melden: falsche Passwörter bekommen weiter die neutrale 401.
-    // Die Reservierung bleibt bestehen, damit das Sperr-Orakel durch das Rate-Limit begrenzt ist.
-    if (isLocked(user)) {
-      await audit(req, { action: 'auth.login_failed', user, entityType: 'users', entityId: user.id, details: { reason: 'locked' } });
-      return res.status(423).json(ACCOUNT_LOCKED);
     }
 
     await releaseAttempts(accountKey, ipKey);
