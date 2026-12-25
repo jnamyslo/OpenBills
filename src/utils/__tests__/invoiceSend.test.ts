@@ -299,7 +299,7 @@ describe('sendInvoiceRouted (Modus pages)', () => {
 });
 
 describe('separateMailNote', () => {
-  const none = { separateMail: 'none' as const, fellBack: false, separateRecipients: [] };
+  const none = { separateMail: 'none' as const, embedded: false, fellBack: false, separateRecipients: [] };
 
   it('kein Fallback und keine separate Mail: leer', () => {
     expect(separateMailNote(none)).toBe('');
@@ -308,7 +308,7 @@ describe('separateMailNote', () => {
 
   it('Fallback, Anhänge separat versendet: nennt die Adressen', () => {
     expect(
-      separateMailNote({ separateMail: 'sent', fellBack: true, separateRecipients: ['a@x.de', 'b@x.de'] })
+      separateMailNote({ ...none, separateMail: 'sent', fellBack: true, separateRecipients: ['a@x.de', 'b@x.de'] })
     ).toBe(' – Anhänge konnten nicht in die Rechnungs-PDF eingefügt werden und wurden separat an a@x.de, b@x.de versendet.');
   });
 
@@ -318,11 +318,25 @@ describe('separateMailNote', () => {
     );
   });
 
+  it('teilweise zusammengeführt (embedded + fellBack): nur "einige" Anhänge, kein Widerspruch zur Erfolgsmeldung', () => {
+    expect(
+      separateMailNote({ ...none, embedded: true, separateMail: 'sent', fellBack: true, separateRecipients: ['lager@x.de'] })
+    ).toBe(' – Einige Anhänge (z. B. Word-Dateien) konnten nicht in die Rechnungs-PDF eingefügt werden und wurden separat an lager@x.de versendet.');
+    expect(separateMailNote({ ...none, embedded: true, fellBack: true })).toBe(
+      ' – Einige Anhänge (z. B. Word-Dateien) konnten nicht in die Rechnungs-PDF eingefügt werden und hängen lose an der Rechnungsmail.'
+    );
+  });
+
+  it('vollständig zusammengeführt (embedded, kein Fallback): leer', () => {
+    expect(separateMailNote({ ...none, embedded: true })).toBe('');
+  });
+
   it('fehlgeschlagene Anhänge-Mail: Warnung mit Adressen, optional mit Rechnungsnummer', () => {
-    const failed = { separateMail: 'failed' as const, fellBack: true, separateRecipients: ['lager@x.de'] };
+    const failed = { ...none, separateMail: 'failed' as const, fellBack: true, separateRecipients: ['lager@x.de'] };
     expect(separateMailNote(failed)).toBe(
       ' – ACHTUNG: Die Anhänge-Mail an lager@x.de ist fehlgeschlagen und muss separat versendet werden.'
     );
+    expect(separateMailNote({ ...failed, embedded: true })).toBe(separateMailNote(failed));
     expect(separateMailNote(failed, 'RE-1')).toBe(
       ' – ACHTUNG: Die Anhänge-Mail zu RE-1 an lager@x.de ist fehlgeschlagen und muss separat versendet werden.'
     );

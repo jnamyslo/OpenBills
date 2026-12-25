@@ -42,7 +42,7 @@ export interface Customer extends Timestamps {
   materials?: MaterialTemplate[];
   /** Archiviert (statt gelöscht): keine neuen Belege, Stammdaten gesperrt. */
   archivedAt?: string | null;
-  /** Anhänge in die E-Rechnung (ZUGFeRD-PDF) einbetten statt separat zu senden. */
+  /** Anhänge in die E-Rechnung (ZUGFeRD-PDF) einfügen statt separat zu senden. */
   embedAttachments?: boolean;
 }
 

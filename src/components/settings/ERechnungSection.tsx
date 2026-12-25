@@ -10,7 +10,7 @@ const EMBED_MODE_OPTIONS: { value: AttachmentEmbedMode; label: string; descripti
   {
     value: 'pages',
     label: 'Als Seiten anfügen (empfohlen)',
-    description: 'PDF- und Bild-Anhänge werden als Seiten hinter die Rechnung gehängt. Word- und Textdateien gehen separat.',
+    description: 'PDF- und Bild-Anhänge werden als Seiten hinter die Rechnung gehängt. Word- und Textdateien gehen separat. Fremde PDFs sind meist nicht PDF/A-konform; die ZUGFeRD-Daten bleiben gültig, strenge PDF/A-Prüfer können das Gesamt-PDF aber beanstanden.',
   },
   {
     value: 'files',

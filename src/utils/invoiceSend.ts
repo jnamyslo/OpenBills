@@ -49,7 +49,7 @@ async function renderFormats(
       ...attachmentOption,
     });
     if (attachmentOption && blob.size > MAX_EMBEDDED_PDF_BYTES) {
-      throw new Error('Rechnungs-PDF mit eingebetteten Anhängen ist zu groß');
+      throw new Error('Rechnungs-PDF mit Anhängen ist zu groß');
     }
     out.push({ format, content: await blobToBase64(blob) });
   }
@@ -139,18 +139,20 @@ export async function sendInvoiceRouted(p: SendInvoiceRoutedParams): Promise<Sen
 }
 
 export function separateMailNote(
-  r: Pick<SendInvoiceRoutedResult, 'separateMail' | 'fellBack' | 'separateRecipients'>,
+  r: Pick<SendInvoiceRoutedResult, 'separateMail' | 'embedded' | 'fellBack' | 'separateRecipients'>,
   invoiceNumber?: string
 ): string {
   const addresses = r.separateRecipients.join(', ');
   if (r.separateMail === 'failed') {
     return ` – ACHTUNG: Die Anhänge-Mail${invoiceNumber ? ` zu ${invoiceNumber}` : ''} an ${addresses} ist fehlgeschlagen und muss separat versendet werden.`;
   }
+  // Teilweise zusammengeführt: Die Erfolgsmeldung nennt bereits eingefügte Anhänge, hier nur der Rest
+  const unmerged = r.embedded ? 'Einige Anhänge (z. B. Word-Dateien) konnten' : 'Anhänge konnten';
   if (r.fellBack && r.separateMail === 'sent') {
-    return ` – Anhänge konnten nicht in die Rechnungs-PDF eingefügt werden und wurden separat an ${addresses} versendet.`;
+    return ` – ${unmerged} nicht in die Rechnungs-PDF eingefügt werden und wurden separat an ${addresses} versendet.`;
   }
   if (r.fellBack) {
-    return ' – Anhänge konnten nicht in die Rechnungs-PDF eingefügt werden und hängen lose an der Rechnungsmail.';
+    return ` – ${unmerged} nicht in die Rechnungs-PDF eingefügt werden und hängen lose an der Rechnungsmail.`;
   }
   return '';
 }
