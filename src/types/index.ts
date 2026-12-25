@@ -14,10 +14,14 @@ export interface Timestamps {
 // Customer Types
 // ============================================================================
 
+/** Verwendungszweck einer Zusatzadresse: general = Standard-Adresse. */
+export type EmailPurpose = 'general' | 'invoice' | 'delivery_note' | 'reminder';
+
 export interface CustomerEmail {
   id: UUID;
   email: string;
   label?: string;
+  purpose?: EmailPurpose;
   isActive: boolean;
 }
 
@@ -38,6 +42,8 @@ export interface Customer extends Timestamps {
   materials?: MaterialTemplate[];
   /** Archiviert (statt gelöscht): keine neuen Belege, Stammdaten gesperrt. */
   archivedAt?: string | null;
+  /** Anhänge in die E-Rechnung (ZUGFeRD-PDF) einbetten statt separat zu senden. */
+  embedAttachments?: boolean;
 }
 
 // ============================================================================

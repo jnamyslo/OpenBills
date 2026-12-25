@@ -22,6 +22,7 @@ import * as migration013 from './013_quote_item_kind.js';
 import * as migration014 from './014_quote_responses.js';
 import * as migration015 from './015_document_archive.js';
 import * as migration016 from './016_customer_archive.js';
+import * as migration017 from './017_customer_mail_routing.js';
 
 // List of all migrations in execution order
 const migrations = [
@@ -41,6 +42,7 @@ const migrations = [
   migration014,
   migration015,
   migration016,
+  migration017,
 ];
 
 /**
