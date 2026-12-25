@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { generateInvoicePDF, generateQuotePDF, generateReminderPDF } from '../../pdfGenerator';
 import { Invoice, Quote } from '../../../types';
-import { testInvoice, testItem, testOptions } from './fixtures';
+import { JPEG_1X1_BASE64, solidPng, testInvoice, testItem, testOptions } from './fixtures';
 
 /**
  * Beispiel-PDFs für veraPDF/Mustang (scripts/pdfa-validate.sh).
@@ -39,12 +39,20 @@ const attachments = [
 const quote = { ...invoice, quoteNumber: 'AN-2026-001', validUntil: '2026-12-31', status: 'sent' } as unknown as Quote;
 
 describe.skipIf(!outDir)('PDF/A-Beispiele schreiben', () => {
-  it('schreibt Rechnung, Rechnung mit Anlagen, Storno, Angebot und Mahnung', async () => {
+  it('schreibt Rechnung, Rechnung mit Anlagen, Rechnung mit angehängten Seiten, Storno, Angebot und Mahnung', async () => {
     const { writeFile } = await import('node:fs/promises');
     const zugferd = { ...testOptions(bank), format: 'zugferd' as const };
+    const bytesBase64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+    // Anhang als Seiten: ein vollständiges PDF/A (Angebot) plus PNG und JPG
+    const appended = [
+      { name: 'Angebot.pdf', content: bytesBase64(new Uint8Array(await (await generateQuotePDF(quote, zugferd)).arrayBuffer())), contentType: 'application/pdf' },
+      { name: 'Foto.png', content: bytesBase64(await solidPng(300, 200)), contentType: 'image/png' },
+      { name: 'Scan.jpg', content: JPEG_1X1_BASE64, contentType: 'image/jpeg' },
+    ];
     const samples: [string, Blob][] = [
       ['rechnung-zugferd.pdf', await generateInvoicePDF(invoice, zugferd)],
       ['rechnung-zugferd-anlagen.pdf', await generateInvoicePDF(invoice, { ...zugferd, embeddedFiles: attachments })],
+      ['rechnung-zugferd-seiten.pdf', await generateInvoicePDF(invoice, { ...zugferd, appendedFiles: appended })],
       ['storno-zugferd.pdf', await generateInvoicePDF(cancellation, zugferd)],
       ['angebot.pdf', await generateQuotePDF(quote, zugferd)],
       ['mahnung-2.pdf', await generateReminderPDF({ ...invoice, status: 'overdue' }, 2, 'Bitte begleichen Sie den offenen Betrag.', 5, zugferd)],
@@ -52,6 +60,6 @@ describe.skipIf(!outDir)('PDF/A-Beispiele schreiben', () => {
     for (const [name, blob] of samples) {
       await writeFile(`${outDir}/${name}`, new Uint8Array(await blob.arrayBuffer()));
     }
-    expect(samples).toHaveLength(5);
+    expect(samples).toHaveLength(6);
   });
 });

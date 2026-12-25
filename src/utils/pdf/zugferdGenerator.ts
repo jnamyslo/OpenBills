@@ -266,7 +266,8 @@ export async function embedZUGFeRDXMLIntoPDF(pdfBuffer: ArrayBuffer, invoice: In
       date: documentDate(invoice.issueDate),
     },
     { xml, conformanceLevel: 'XRECHNUNG' },
-    options.embeddedFiles
+    options.embeddedFiles,
+    options.appendedFiles
   );
 }
 

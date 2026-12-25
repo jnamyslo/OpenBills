@@ -1,6 +1,7 @@
 import { AFRelationship, PDFArray, PDFDict, PDFDocument, PDFHeader, PDFHexString, PDFName, PDFString } from 'pdf-lib';
 import type { PDFObject } from 'pdf-lib';
 import { SRGB_ICC_BASE64 } from './srgbProfile';
+import { appendAttachmentPages } from './mergeAttachments';
 
 /**
  * PDF/A-3b für alle ausgegebenen Belege (Rechnung, Storno, Angebot, Mahnung).
@@ -106,7 +107,7 @@ export function buildXmp(meta: PdfAMetadata, facturX?: FacturXAttachment): strin
 <?xpacket end="w"?>`;
 }
 
-const decodeBase64 = (content: string) =>
+export const decodeBase64 = (content: string) =>
   Uint8Array.from(atob(content.replace(/^data:[^,]*,/, '')), c => c.charCodeAt(0));
 
 /**
@@ -150,12 +151,16 @@ export async function finalizePdfA(
   pdfBytes: ArrayBuffer,
   meta: PdfAMetadata,
   facturX?: FacturXAttachment,
-  embeddedFiles?: EmbeddedFile[]
+  embeddedFiles?: EmbeddedFile[],
+  appendedFiles?: EmbeddedFile[]
 ): Promise<Uint8Array> {
   // updateMetadata: false – sonst setzt pdf-lib Producer und Datum auf „jetzt“
   const doc = await PDFDocument.load(pdfBytes, { updateMetadata: false });
   const { context, catalog } = doc;
   context.header = PDFHeader.forVersion(1, 7);
+
+  // Seiten der Anhänge direkt hinter die Rechnungsseiten (nur zusammen mit factur-x.xml)
+  if (facturX && appendedFiles && appendedFiles.length > 0) await appendAttachmentPages(doc, appendedFiles);
 
   // Info-Dictionary muss den XMP-Werten entsprechen
   doc.setTitle(meta.title);
@@ -214,7 +219,8 @@ export async function finalizePdfABlob(
   pdfBytes: ArrayBuffer,
   meta: PdfAMetadata,
   facturX?: FacturXAttachment,
-  embeddedFiles?: EmbeddedFile[]
+  embeddedFiles?: EmbeddedFile[],
+  appendedFiles?: EmbeddedFile[]
 ): Promise<Blob> {
-  return new Blob([await finalizePdfA(pdfBytes, meta, facturX, embeddedFiles)], { type: 'application/pdf' });
+  return new Blob([await finalizePdfA(pdfBytes, meta, facturX, embeddedFiles, appendedFiles)], { type: 'application/pdf' });
 }

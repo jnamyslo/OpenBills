@@ -40,6 +40,8 @@ export interface PDFOptions {
   customer: Customer;
   /** Anlagen, die ins ZUGFeRD-PDF/A-3 eingebettet werden (nur Format `zugferd`, nicht Entwurf) */
   embeddedFiles?: EmbeddedFile[];
+  /** Anhänge, deren Seiten ans ZUGFeRD-PDF angehängt werden (nur Format `zugferd`, nicht Entwurf) */
+  appendedFiles?: EmbeddedFile[];
 }
 
 export interface JobPDFOptions {
