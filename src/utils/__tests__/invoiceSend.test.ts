@@ -1,0 +1,159 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('../../services/api', () => ({
+  apiService: { sendInvoiceEmailMultiFormat: vi.fn(), sendAttachmentsEmail: vi.fn() },
+}));
+vi.mock('../pdfGenerator', () => ({ generateInvoicePDF: vi.fn() }));
+
+import { apiService } from '../../services/api';
+import { generateInvoicePDF } from '../pdfGenerator';
+import { MAX_EMBEDDED_PDF_BYTES, separateMailNote, sendInvoiceRouted } from '../invoiceSend';
+import type { Company, Customer, Invoice } from '../../types';
+
+const multiMock = vi.mocked(apiService.sendInvoiceEmailMultiFormat);
+const separateMock = vi.mocked(apiService.sendAttachmentsEmail);
+const pdfMock = vi.mocked(generateInvoicePDF);
+
+const invoice = { id: 'inv-1', invoiceNumber: 'RE-1', status: 'sent' } as Invoice;
+const company = {} as Company;
+const attachments = [{ name: 'Lieferschein.pdf', content: 'QUJD', contentType: 'application/pdf' }];
+const recipients = ['kunde@x.de'];
+
+const customer = (over: Partial<Customer> = {}) =>
+  ({
+    id: 'c1',
+    email: 'kunde@x.de',
+    additionalEmails: [
+      { email: 'lager@x.de', isActive: true, purpose: 'delivery_note' },
+    ],
+    embedAttachments: true,
+    ...over,
+  }) as unknown as Customer;
+
+const bigBlob = () => {
+  const blob = new Blob(['%PDF']);
+  Object.defineProperty(blob, 'size', { value: MAX_EMBEDDED_PDF_BYTES + 1 });
+  return blob;
+};
+
+const params = (c: Customer, over = {}) => ({
+  invoice,
+  company,
+  customer: c,
+  formats: ['zugferd' as const, 'xrechnung' as const],
+  recipients,
+  customText: 'Hallo',
+  attachments,
+  ...over,
+});
+
+beforeEach(() => {
+  multiMock.mockReset();
+  separateMock.mockReset();
+  pdfMock.mockReset();
+  multiMock.mockResolvedValue({ success: true, message: 'ok' });
+  separateMock.mockResolvedValue({ success: true, message: 'ok' });
+  pdfMock.mockImplementation(async () => new Blob(['%PDF']));
+});
+
+describe('sendInvoiceRouted', () => {
+  it('Option aus: je Format ein PDF ohne Einbettung, Anhänge lose', async () => {
+    const r = await sendInvoiceRouted(params(customer({ embedAttachments: false })));
+
+    expect(pdfMock).toHaveBeenCalledTimes(2);
+    for (const call of pdfMock.mock.calls) expect(call[1]).not.toHaveProperty('embeddedFiles');
+    expect(pdfMock.mock.calls.map((c) => c[1].format)).toEqual(['zugferd', 'xrechnung']);
+    expect(multiMock).toHaveBeenCalledTimes(1);
+    expect(multiMock.mock.calls[0][4]).toEqual(attachments);
+    expect(separateMock).not.toHaveBeenCalled();
+    expect(r).toMatchObject({ separateMail: 'none', embedded: false });
+  });
+
+  it('Option an: nur zugferd mit eingebetteten Anhängen, keine losen', async () => {
+    const r = await sendInvoiceRouted(params(customer()));
+
+    expect(pdfMock).toHaveBeenCalledTimes(1);
+    expect(pdfMock.mock.calls[0][1]).toMatchObject({ format: 'zugferd', embeddedFiles: attachments });
+    expect(multiMock.mock.calls[0][1].map((f) => f.format)).toEqual(['zugferd']);
+    expect(multiMock.mock.calls[0][4]).toEqual([]);
+    expect(separateMock).not.toHaveBeenCalled();
+    expect(r).toMatchObject({ separateMail: 'none', embedded: true });
+  });
+
+  it('PDF über der Grenze: neu ohne Einbettung, Anhänge an Lieferschein-Adressen', async () => {
+    pdfMock.mockResolvedValueOnce(bigBlob());
+    const r = await sendInvoiceRouted(params(customer()));
+
+    expect(pdfMock).toHaveBeenCalledTimes(2);
+    expect(pdfMock.mock.calls[1][1]).not.toHaveProperty('embeddedFiles');
+    expect(multiMock).toHaveBeenCalledTimes(1);
+    expect(multiMock.mock.calls[0][4]).toEqual([]);
+    expect(separateMock).toHaveBeenCalledWith(['lager@x.de'], invoice, attachments);
+    expect(r).toMatchObject({ separateMail: 'sent', embedded: false });
+  });
+
+  it('Erzeugung mit Einbettung wirft: gleicher Fallback', async () => {
+    pdfMock.mockRejectedValueOnce(new Error('InvalidCharacterError'));
+    const r = await sendInvoiceRouted(params(customer()));
+
+    expect(pdfMock).toHaveBeenCalledTimes(2);
+    expect(pdfMock.mock.calls[1][1]).not.toHaveProperty('embeddedFiles');
+    expect(separateMock).toHaveBeenCalledWith(['lager@x.de'], invoice, attachments);
+    expect(r).toMatchObject({ separateMail: 'sent', embedded: false });
+  });
+
+  it('Fallback ohne Lieferschein-Adresse: Anhänge lose an der Rechnungsmail', async () => {
+    pdfMock.mockResolvedValueOnce(bigBlob());
+    const r = await sendInvoiceRouted(params(customer({ additionalEmails: [] })));
+
+    expect(multiMock).toHaveBeenCalledTimes(1);
+    expect(multiMock.mock.calls[0][4]).toEqual(attachments);
+    expect(separateMock).not.toHaveBeenCalled();
+    expect(r).toMatchObject({ separateMail: 'none', embedded: false });
+  });
+
+  it('Anhänge-Mail wirft: failed, kein Wurf, Rechnungsmail genau einmal', async () => {
+    pdfMock.mockResolvedValueOnce(bigBlob());
+    separateMock.mockRejectedValueOnce(new Error('smtp down'));
+    const r = await sendInvoiceRouted(params(customer()));
+
+    expect(r).toMatchObject({ separateMail: 'failed', embedded: false });
+    expect(r.result.success).toBe(true);
+    expect(multiMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('Anhänge-Mail liefert success=false: failed', async () => {
+    pdfMock.mockResolvedValueOnce(bigBlob());
+    separateMock.mockResolvedValueOnce({ success: false, message: 'nope' });
+    const r = await sendInvoiceRouted(params(customer()));
+    expect(r.separateMail).toBe('failed');
+  });
+
+  it('Rechnungsmail wirft: Fehler weitergereicht, keine Anhänge-Mail', async () => {
+    pdfMock.mockResolvedValueOnce(bigBlob());
+    multiMock.mockRejectedValueOnce(new Error('smtp down'));
+
+    await expect(sendInvoiceRouted(params(customer()))).rejects.toThrow('smtp down');
+    expect(separateMock).not.toHaveBeenCalled();
+  });
+
+  it('Option an, keine Anhänge: nur zugferd, kein zweiter Versand', async () => {
+    const r = await sendInvoiceRouted(params(customer(), { attachments: [] }));
+
+    expect(pdfMock).toHaveBeenCalledTimes(1);
+    expect(pdfMock.mock.calls[0][1].format).toBe('zugferd');
+    expect(multiMock.mock.calls[0][1].map((f) => f.format)).toEqual(['zugferd']);
+    expect(separateMock).not.toHaveBeenCalled();
+    expect(r).toMatchObject({ separateMail: 'none', embedded: false });
+  });
+});
+
+describe('separateMailNote', () => {
+  it('warnt nur bei fehlgeschlagener Anhänge-Mail', () => {
+    expect(separateMailNote('none')).toBe('');
+    expect(separateMailNote('sent')).toBe('');
+    expect(separateMailNote('failed')).toBe(
+      ' – ACHTUNG: Die Anhänge-Mail ist fehlgeschlagen und muss separat versendet werden.'
+    );
+  });
+});
