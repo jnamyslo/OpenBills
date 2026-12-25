@@ -29,14 +29,22 @@ const cancellation: Invoice = {
   items: items.map(i => ({ ...i, quantity: -i.quantity, total: -i.total })),
   subtotal: -invoice.subtotal, taxAmount: -invoice.taxAmount, total: -invoice.total,
 };
+// Minimales gültiges PDF als Anlage (Umlaut im Namen: Prüfbericht Größe.pdf)
+const attachmentPdf = btoa('%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n'
+  + '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n');
+const attachments = [
+  { name: 'Prüfbericht Größe.pdf', content: `data:application/pdf;base64,${attachmentPdf}`, contentType: 'application/pdf' },
+  { name: 'Hinweis.txt', content: btoa('Bitte beachten: Lieferung erfolgt am Montag.'), contentType: 'text/plain' },
+];
 const quote = { ...invoice, quoteNumber: 'AN-2026-001', validUntil: '2026-12-31', status: 'sent' } as unknown as Quote;
 
 describe.skipIf(!outDir)('PDF/A-Beispiele schreiben', () => {
-  it('schreibt Rechnung, Storno, Angebot und Mahnung', async () => {
+  it('schreibt Rechnung, Rechnung mit Anlagen, Storno, Angebot und Mahnung', async () => {
     const { writeFile } = await import('node:fs/promises');
     const zugferd = { ...testOptions(bank), format: 'zugferd' as const };
     const samples: [string, Blob][] = [
       ['rechnung-zugferd.pdf', await generateInvoicePDF(invoice, zugferd)],
+      ['rechnung-zugferd-anlagen.pdf', await generateInvoicePDF(invoice, { ...zugferd, embeddedFiles: attachments })],
       ['storno-zugferd.pdf', await generateInvoicePDF(cancellation, zugferd)],
       ['angebot.pdf', await generateQuotePDF(quote, zugferd)],
       ['mahnung-2.pdf', await generateReminderPDF({ ...invoice, status: 'overdue' }, 2, 'Bitte begleichen Sie den offenen Betrag.', 5, zugferd)],
@@ -44,6 +52,6 @@ describe.skipIf(!outDir)('PDF/A-Beispiele schreiben', () => {
     for (const [name, blob] of samples) {
       await writeFile(`${outDir}/${name}`, new Uint8Array(await blob.arrayBuffer()));
     }
-    expect(samples).toHaveLength(4);
+    expect(samples).toHaveLength(5);
   });
 });

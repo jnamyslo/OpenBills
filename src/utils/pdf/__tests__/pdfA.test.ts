@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { PDFArray, PDFDict, PDFDocument, PDFName, PDFRawStream, PDFStream } from 'pdf-lib';
+import { decodePDFRawStream, PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFRawStream, PDFStream, PDFString } from 'pdf-lib';
 import { generateInvoicePDF, generateQuotePDF, generateReminderPDF } from '../../pdfGenerator';
+import type { EmbeddedFile } from '../pdfA';
 import { testInvoice, testItem, testOptions } from './fixtures';
 import type { Invoice, Quote } from '../../../types';
 
@@ -31,6 +32,91 @@ const quote = (status: Quote['status']): Quote => ({
 } as unknown as Quote);
 
 const zugferd = { ...testOptions(), format: 'zugferd' as const };
+
+interface FileSpec { name: string; relationship: string; mime: string; bytes: Uint8Array }
+
+/** Dateispezifikationen aus dem `EmbeddedFiles`-Namensbaum, in Baumreihenfolge. */
+const embeddedSpecs = (doc: PDFDocument): FileSpec[] => {
+  const tree = doc.catalog.lookup(PDFName.of('Names'), PDFDict).lookup(PDFName.of('EmbeddedFiles'), PDFDict);
+  const names = tree.lookup(PDFName.of('Names'), PDFArray);
+  const specs: FileSpec[] = [];
+  for (let i = 0; i < names.size(); i += 2) {
+    const spec = names.lookup(i + 1, PDFDict);
+    const stream = spec.lookup(PDFName.of('EF'), PDFDict).lookup(PDFName.of('F'), PDFStream) as PDFRawStream;
+    specs.push({
+      name: (spec.lookup(PDFName.of('UF')) as PDFHexString | PDFString).decodeText(),
+      relationship: String(spec.get(PDFName.of('AFRelationship'))),
+      mime: String(stream.dict.get(PDFName.of('Subtype'))),
+      bytes: decodePDFRawStream(stream).decode(),
+    });
+  }
+  return specs;
+};
+
+const utf8 = (s: string) => new TextEncoder().encode(s);
+const base64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+const attachment = (name: string, content: string, contentType = 'text/plain') =>
+  ({ name, content: base64(utf8(content)), contentType });
+
+describe('PDF/A-3b Anlagen', () => {
+  const generate = (embeddedFiles: EmbeddedFile[]) =>
+    generateInvoicePDF(invoice(), { ...zugferd, embeddedFiles });
+
+  it('bettet Anlagen als Supplement ein (Namensbaum sortiert), factur-x.xml bleibt Alternative, XMP unverändert', async () => {
+    const blob = await generate([attachment('b.txt', 'Zwei'), attachment('a.txt', 'Eins')]);
+    const doc = await load(blob);
+
+    expect(doc.catalog.lookup(PDFName.of('AF'), PDFArray).size()).toBe(3);
+    const specs = embeddedSpecs(doc);
+    expect(specs.map(s => s.name)).toEqual(['a.txt', 'b.txt', 'factur-x.xml']);
+    const by = (name: string) => specs.find(s => s.name === name)!;
+    expect(by('factur-x.xml').relationship).toBe('/Alternative');
+    expect(by('a.txt').relationship).toBe('/Supplement');
+    expect(by('b.txt').relationship).toBe('/Supplement');
+    expect(by('a.txt').mime).toBe('/text#2Fplain');
+    expect(new TextDecoder().decode(by('b.txt').bytes)).toBe('Zwei');
+
+    const xmp = xmpOf(doc)!;
+    expect(xmp).toContain('<fx:DocumentFileName>factur-x.xml</fx:DocumentFileName>');
+    expect(xmp).toBe(xmpOf(await load(await generateInvoicePDF(invoice(), zugferd))));
+  });
+
+  it('Anlage namens factur-x.xml und gleichnamige Anlagen erhalten eindeutige Namen', async () => {
+    const plain = embeddedSpecs(await load(await generateInvoicePDF(invoice(), zugferd)))[0];
+    const blob = await generate([
+      attachment('factur-x.xml', '<fake/>', 'text/xml'),
+      attachment('Plan.pdf', 'x', 'application/pdf'),
+      attachment('plan.PDF', 'y', 'application/pdf'),
+      attachment('Plan.pdf', 'z', 'application/pdf'),
+    ]);
+    const specs = embeddedSpecs(await load(blob));
+    expect(specs.map(s => s.name).sort()).toEqual(
+      ['Plan.pdf', 'factur-x.xml', 'factur-x_2.xml', 'plan_2.PDF', 'Plan_3.pdf'].sort()
+    );
+    const facturX = specs.find(s => s.name === 'factur-x.xml')!;
+    expect(facturX.relationship).toBe('/Alternative');
+    expect(facturX.bytes).toEqual(plain.bytes);
+    const fake = specs.find(s => s.name === 'factur-x_2.xml')!;
+    expect(new TextDecoder().decode(fake.bytes)).toBe('<fake/>');
+  });
+
+  it('entfernt ein Data-URL-Präfix; Umlaut im Namen bleibt erhalten', async () => {
+    const raw = Uint8Array.from([0, 1, 2, 250, 251, 252, 255]);
+    const blob = await generate([
+      { name: 'Übersicht Größe.pdf', content: `data:application/pdf;base64,${base64(raw)}`, contentType: 'application/pdf' },
+    ]);
+    const specs = embeddedSpecs(await load(blob));
+    const spec = specs.find(s => s.name === 'Übersicht Größe.pdf')!;
+    expect(spec.bytes).toEqual(raw);
+    expect(spec.mime).toBe('/application#2Fpdf');
+  });
+
+  it('leere Anlagenliste und fehlende Liste ändern die Ausgabe nicht', async () => {
+    const bytes = async (blob: Blob) => new Uint8Array(await blob.arrayBuffer());
+    const base = await bytes(await generateInvoicePDF(invoice(), zugferd));
+    expect(await bytes(await generate([]))).toEqual(base);
+  });
+});
 
 describe('PDF/A-3b', () => {
   it('ZUGFeRD-Rechnung: XMP mit PDF/A-3B und Factur-X, OutputIntent, factur-x.xml mit /AF', async () => {

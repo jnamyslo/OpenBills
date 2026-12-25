@@ -265,7 +265,8 @@ export async function embedZUGFeRDXMLIntoPDF(pdfBuffer: ArrayBuffer, invoice: In
       title: `${isCancellation(invoice) ? 'Stornorechnung' : 'Rechnung'} ${invoice.invoiceNumber}`,
       date: documentDate(invoice.issueDate),
     },
-    { xml, conformanceLevel: 'XRECHNUNG' }
+    { xml, conformanceLevel: 'XRECHNUNG' },
+    options.embeddedFiles
   );
 }
 
