@@ -309,7 +309,7 @@ router.get('/:id', async (req, res) => {
 // Create new customer
 router.post('/', async (req, res) => {
   try {
-    const { name, email, address, addressSupplement, city, postalCode, country, taxId, phone } = req.body;
+    const { name, email, address, addressSupplement, city, postalCode, country, taxId, phone, embedAttachments } = req.body;
 
     const validation = validateSchema(req.body, schemas.customer);
     if (!validation.valid) {
@@ -348,10 +348,10 @@ router.post('/', async (req, res) => {
 
       try {
         const result = await query(`
-          INSERT INTO customers (customer_number, name, email, address, address_supplement, city, postal_code, country, tax_id, phone)
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+          INSERT INTO customers (customer_number, name, email, address, address_supplement, city, postal_code, country, tax_id, phone, embed_attachments)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, false))
           RETURNING *
-        `, [customerNumber, name, email || null, address, addressSupplement || null, city, postalCode, country, taxId, phone]);
+        `, [customerNumber, name, email || null, address, addressSupplement || null, city, postalCode, country, taxId, phone, typeof embedAttachments === 'boolean' ? embedAttachments : null]);
 
         const row = result.rows[0];
         const customer = {

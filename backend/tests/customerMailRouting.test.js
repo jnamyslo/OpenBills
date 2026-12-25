@@ -96,4 +96,22 @@ describe.skipIf(!hasDb)('Kunden-Mailrouting: Zweckadressen und Einbett-Option', 
     expect(res.status).toBe(201);
     expect(res.body.embedAttachments).toBe(false);
   });
+
+  it('POST /api/customers speichert embedAttachments: true', async () => {
+    const res = await send('post', '/api/customers', { ...customerBody, embedAttachments: true });
+    expect(res.status).toBe(201);
+    expect(res.body.embedAttachments).toBe(true);
+    const detail = await send('get', `/api/customers/${res.body.id}`);
+    expect(detail.body.embedAttachments).toBe(true);
+  });
+
+  it('POST /api/customers ohne Feld oder mit Nicht-Boolean ergibt false', async () => {
+    const without = await send('post', '/api/customers', customerBody);
+    expect((await send('get', `/api/customers/${without.body.id}`)).body.embedAttachments).toBe(false);
+
+    const str = await send('post', '/api/customers', { ...customerBody, embedAttachments: 'true' });
+    expect(str.status).toBe(201);
+    expect(str.body.embedAttachments).toBe(false);
+    expect((await send('get', `/api/customers/${str.body.id}`)).body.embedAttachments).toBe(false);
+  });
 });
