@@ -202,6 +202,29 @@ describe.skipIf(!hasDb)('Auth-Flows: Setup, Einladung, Reset, 2FA', () => {
       expect((await post(`/api/auth/password-reset/${token}`, { password: NEW_PASSWORD })).status).toBe(400);
     });
 
+    it('Hosted-Tarif: Antwort kennzeichnet die Instanz, unabhängig vom Konto', async () => {
+      await makeUser();
+      vi.stubEnv('OPENBILLS_PLAN', 'starter');
+      try {
+        for (const email of ['max@firma.de', 'niemand@firma.de']) {
+          expect((await post('/api/auth/password-reset/request', { email })).body).toEqual({ ok: true, hosted: true });
+        }
+        await vi.waitFor(() => expect(mail.sendPasswordResetMail).toHaveBeenCalledTimes(1));
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('Reset lässt 2FA aktiv: Login mit neuem Passwort verlangt weiter den Code', async () => {
+      const user = await makeUser();
+      await pool.query(`UPDATE users SET totp_secret_enc = 'v1:x', totp_enabled_at = now() WHERE id = $1`, [user.id]);
+      await post('/api/auth/password-reset/request', { email: 'max@firma.de' });
+      await vi.waitFor(() => expect(mail.sendPasswordResetMail).toHaveBeenCalledTimes(1));
+      expect(mail.sendPasswordResetMail.mock.calls[0][1].totpEnabled).toBe(true);
+      expect((await post(`/api/auth/password-reset/${tokenFromMail()}`, { password: NEW_PASSWORD })).status).toBe(204);
+      expect((await login('max@firma.de', NEW_PASSWORD)).body).toEqual({ mfaRequired: true });
+    });
+
     it('Reset hebt Sperre auf', async () => {
       const user = await makeUser();
       await pool.query(`UPDATE users SET failed_login_count = 7, locked_until = now() + interval '10 minutes' WHERE id = $1`, [user.id]);

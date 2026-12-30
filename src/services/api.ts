@@ -950,7 +950,7 @@ class ApiService {
     return this.request(`/auth/invite/${encodeURIComponent(token)}`, { method: 'POST', body: JSON.stringify(data) });
   }
 
-  async requestPasswordReset(email: string): Promise<{ ok: boolean }> {
+  async requestPasswordReset(email: string): Promise<{ ok: boolean; hosted?: boolean }> {
     return this.request('/auth/password-reset/request', { method: 'POST', body: JSON.stringify({ email }) });
   }
 

@@ -6,6 +6,7 @@ import { AuthField, AuthLayout, AuthLink, AuthMessage, AuthSubmitButton } from '
 export function ForgotPasswordPage() {
   const [email, setEmail] = useState('');
   const [submitted, setSubmitted] = useState(false);
+  const [hosted, setHosted] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -14,7 +15,8 @@ export function ForgotPasswordPage() {
     setBusy(true);
     setError(null);
     try {
-      await apiService.requestPasswordReset(email.trim());
+      const result = await apiService.requestPasswordReset(email.trim());
+      setHosted(Boolean(result.hosted));
       setSubmitted(true);
     } catch (err) {
       setError(errorMessage(err));
@@ -29,7 +31,8 @@ export function ForgotPasswordPage() {
         <div className="space-y-4">
           <AuthMessage kind="success">
             Falls ein Konto mit dieser E-Mail-Adresse existiert, haben wir einen Link zum Zurücksetzen gesendet.
-            Der Link ist eine Stunde gültig. Falls keine E-Mail ankommt, wenden Sie sich an Ihren Administrator.
+            Der Link ist eine Stunde gültig. Falls keine E-Mail ankommt, wenden Sie sich an Ihren Administrator
+            {hosted ? ' oder an den OpenBills Support (support@openbills.de).' : '.'}
           </AuthMessage>
           <div className="text-center">
             <AuthLink href="#dashboard">Zur Anmeldung</AuthLink>

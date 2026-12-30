@@ -13,6 +13,7 @@ import { getAuthConfig } from '../auth/config.js';
 import { isDemoMode, DEMO_EMAIL } from '../demo/index.js';
 import { dropSessionSchema } from '../demo/sessionSchema.js';
 import { isSmtpConfigured, sendPasswordResetMail } from '../services/authMailService.js';
+import { getPlanName } from '../utils/plan.js';
 import { reserveAttempt, releaseAttempt, clearRateLimit, LIMITS } from '../auth/rateLimit.js';
 import {
   createSession, completeMfa, deleteSession, deleteUserSessions, setSessionCookie, clearSessionCookie,
@@ -425,7 +426,10 @@ async function processResetRequest(req, email) {
     await revokeTokens({ kind: 'password_reset', userId: user.id });
     const token = await createAuthToken({ kind: 'password_reset', userId: user.id, ttlMs: RESET_TTL_MS });
     await audit(req, { action: 'auth.password_reset_requested', user, entityType: 'users', entityId: user.id });
-    await sendPasswordResetMail(user.email, { link: `${getAuthConfig().publicUrl}/#reset/${token}` });
+    await sendPasswordResetMail(user.email, {
+      link: `${getAuthConfig().publicUrl}/#reset/${token}`,
+      totpEnabled: Boolean(user.totp_enabled_at),
+    });
   } catch (err) {
     logger.error('Passwort-Reset-Anfrage fehlgeschlagen', { error: err?.message });
   }
@@ -442,7 +446,7 @@ router.post('/password-reset/request', async (req, res) => {
     const retryAfter = Math.max(ip, account);
     if (retryAfter > 0) return sendRateLimited(res, retryAfter);
 
-    res.json({ ok: true });
+    res.json({ ok: true, ...(getPlanName() !== 'selfhosted' && { hosted: true }) });
     processResetRequest(req, normalized);
     return undefined;
   } catch (err) {

@@ -2,6 +2,7 @@ import { query } from '../database.js';
 import { createTransporter, getSenderInfo } from './emailService.js';
 import { getMailRoute, createPlatformTransporter, PLATFORM_SYSTEM_SENDER } from './mailRouting.js';
 import { renderAuthMail } from './authMailLayout.js';
+import { getPlanName } from '../utils/plan.js';
 
 export const isSmtpConfigured = async () => {
   if (await getMailRoute('system') === 'platform') return true;
@@ -54,11 +55,20 @@ export const sendInviteMail = async (to, { link, inviterName }) => {
   await send(to, 'Einladung zu OpenBills', text, html);
 };
 
-export const sendPasswordResetMail = async (to, { link }) => {
-  const text = `Hallo,\n\nfür Ihr OpenBills-Konto wurde das Zurücksetzen des Passworts angefordert.\n\nNeues Passwort festlegen:\n${link}\n\nDer Link ist 1 Stunde gültig und kann nur einmal verwendet werden. Wenn Sie das nicht angefordert haben, können Sie diese E-Mail ignorieren.\n`;
+const totpResetHint = () => {
+  const contact = getPlanName() === 'selfhosted'
+    ? 'Ihren Administrator'
+    : 'Ihren Administrator oder den OpenBills Support (support@openbills.de)';
+  return `Für Ihr Konto ist die Zwei-Faktor-Anmeldung aktiv. Sie bleibt auch nach dem Zurücksetzen des Passworts bestehen. Wenn Sie keinen Zugriff auf Ihre Authenticator-App haben, verwenden Sie einen Ihrer Wiederherstellungscodes oder wenden Sie sich an ${contact}.`;
+};
+
+export const sendPasswordResetMail = async (to, { link, totpEnabled }) => {
+  const hint = totpEnabled ? totpResetHint() : '';
+  const text = `Hallo,\n\nfür Ihr OpenBills-Konto wurde das Zurücksetzen des Passworts angefordert.\n\nNeues Passwort festlegen:\n${link}\n\n${hint ? `${hint}\n\n` : ''}Der Link ist 1 Stunde gültig und kann nur einmal verwendet werden. Wenn Sie das nicht angefordert haben, können Sie diese E-Mail ignorieren.\n`;
   const html = renderAuthMail({
     heading: 'Passwort zurücksetzen',
     paragraphs: ['Hallo,', 'für Ihr OpenBills-Konto wurde das Zurücksetzen des Passworts angefordert.'],
+    hint,
     buttonLabel: 'Neues Passwort festlegen',
     link,
     note: 'Der Link ist 1 Stunde gültig und kann nur einmal verwendet werden. Wenn Sie das nicht angefordert haben, können Sie diese E-Mail ignorieren.',

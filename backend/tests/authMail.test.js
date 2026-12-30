@@ -36,6 +36,31 @@ describe('Auth-Mails', () => {
     expect(m.from).toContain('from@x.de');
   });
 
+  it('sendPasswordResetMail ohne 2FA enthält keinen 2FA-Hinweis', async () => {
+    await sendPasswordResetMail('a@b.de', { link: 'https://x/#reset/t' });
+    const { text, html } = sendMail.mock.calls[0][0];
+    expect(text).not.toContain('Zwei-Faktor');
+    expect(html).not.toContain('Zwei-Faktor');
+  });
+
+  it.each([
+    ['Self-Hosted ohne Support-Adresse', '', false],
+    ['Hosted mit Support-Adresse', 'starter', true],
+  ])('sendPasswordResetMail mit 2FA: %s', async (_, plan, support) => {
+    vi.stubEnv('OPENBILLS_PLAN', plan);
+    try {
+      await sendPasswordResetMail('a@b.de', { link: 'https://x/#reset/t', totpEnabled: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    const { text, html } = sendMail.mock.calls[0][0];
+    for (const body of [text, html]) {
+      expect(body).toContain('Wiederherstellungscodes');
+      expect(body).toContain('Administrator');
+      expect(body.includes('support@openbills.de')).toBe(support);
+    }
+  });
+
   it('sendInviteMail escaped HTML', async () => {
     await sendInviteMail('a@b.de', { link: 'https://x/#invite/t?a=1&b="2"', inviterName: '<b>Max</b>' });
     const m = sendMail.mock.calls[0][0];
